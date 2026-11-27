@@ -295,7 +295,8 @@ export function analyzePlane(r, t0, t1, { kind = 'param', N = 1600 } = {}) {
   }
 
   // 曲率的极大、极小，以及尖点（速率降到 0）
-  const sMax = maxAbs(S);
+  // 用中位数而不是最大值作参照：曲线伸向无穷远时最大速率没有意义
+  const sMax = median(S);
   const kOf = (t) => Math.abs(planeFrame(r, t, h).k);
   const kTol = (v) => 1e-6 * (1 + Math.abs(v));
   for (const i of findExtrema(KA, N, closed, W, 1, kTol)) {

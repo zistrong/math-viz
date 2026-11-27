@@ -4,6 +4,7 @@ import { MathfieldElement } from 'mathlive';
 import { compileTex, compileEquation, evalConstant } from './tex.js';
 import { analyzePlane, analyzeSpace, criticalPoints, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
 import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } from './implicit.js';
+import { detectConic, findAsymptotes } from './conic.js';
 import { Viewer, ramp } from './scene.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
@@ -57,6 +58,10 @@ const PRESETS = {
     { name: '有理函数', exprs: ['\\frac{x}{1+x^2}'], ranges: [['-5', '5']] },
     { name: '衰减振荡', exprs: ['e^{-\\frac{x}{4}}\\sin\\left(2x\\right)'], ranges: [['0', '10']] },
     { name: '正切（有间断点）', exprs: ['\\tan x'], ranges: [['-4', '4']] },
+    { name: '抛物线（焦点与准线）', exprs: ['\\frac{x^2}{4}'], ranges: [['-4', '4']] },
+    { name: '反比例函数（双曲线）', exprs: ['\\frac{1}{x}'], ranges: [['-4', '4']] },
+    { name: '斜渐近线 x + 1/x', exprs: ['x+\\frac{1}{x}'], ranges: [['-5', '5']] },
+    { name: '反正切（两条水平渐近线）', exprs: ['\\arctan x'], ranges: [['-8', '8']] },
   ],
   param2: [
     { name: '椭圆', exprs: ['2\\cos t', '\\sin t'], ranges: [['0', '2pi']] },
@@ -68,6 +73,7 @@ const PRESETS = {
     { name: '心形线', exprs: ['1+\\cos\\theta'], ranges: [['0', '2pi']] },
     { name: '四叶玫瑰线', exprs: ['\\cos\\left(2\\theta\\right)'], ranges: [['0', '2pi']] },
     { name: '阿基米德螺线', exprs: ['\\frac{\\theta}{2}'], ranges: [['0', '6pi']] },
+    { name: '圆锥曲线 r = 2/(1+a·cosθ)', exprs: ['\\frac{2}{1+a\\cos\\theta}'], ranges: [['0', '2pi']], params: { a: 0.6 } },
     { name: '双纽线型 r = 1+2cosθ', exprs: ['1+2\\cos\\theta'], ranges: [['0', '2pi']] },
   ],
   imp2: [
@@ -123,6 +129,9 @@ const FEATURES = {
   zero: { name: '零点', color: '#5b6573', group: 'zero' },
   kmax: { name: '曲率极大', color: '#d9730d', group: 'curvature' },
   kmin: { name: '曲率极小', color: '#0f8f9c', group: 'curvature' },
+  focus: { name: '焦点', color: '#c0187a', group: 'conic' },
+  center: { name: '中心', color: '#3b4654', group: 'conic' },
+  vertex: { name: '顶点', color: '#8a5a00', group: 'conic' },
 };
 
 const TOGGLES = [
@@ -130,6 +139,8 @@ const TOGGLES = [
   { key: 'inflection', label: '拐点 / 尖点' },
   { key: 'zero', label: '零点' },
   { key: 'curvature', label: '曲率极值' },
+  { key: 'conic', label: '焦点 / 顶点 / 准线' },
+  { key: 'asymptote', label: '渐近线' },
 ];
 
 const CURVE_STOPS = ['#2563eb', '#7c3aed', '#db2777', '#f97316'];
@@ -196,6 +207,145 @@ function robustRange(values) {
 
 const padRange = (lo, hi, f) => [lo - (hi - lo) * f, hi + (hi - lo) * f];
 
+// ---------- 解析几何：方程的文字写法 ----------
+
+const zeroish = (v, ref = 1) => (Math.abs(v) < 1e-9 * ref ? 0 : v);
+const vec = (v, n) => `(${v.slice(0, n).map((q) => fmt(zeroish(q), 3)).join(', ')})`;
+
+// 过点 p、方向 d 的直线方程
+function lineText(p, d) {
+  const n = Math.hypot(d[0], d[1]);
+  if (!(n > 0) || !Number.isFinite(n)) return '—';
+  if (Math.abs(d[0]) < 1e-9 * n) return `x = ${fmt(zeroish(p[0]))}`;
+  const k = zeroish(d[1] / d[0]);
+  const m = zeroish(p[1] - k * p[0], 1 + Math.abs(p[1]));
+  if (k === 0) return `y = ${fmt(m)}`;
+  const kx = Math.abs(k - 1) < 1e-9 ? 'x' : Math.abs(k + 1) < 1e-9 ? '−x' : `${fmt(k)}x`;
+  if (m === 0) return `y = ${kx}`;
+  return `y = ${kx} ${m < 0 ? '−' : '+'} ${fmt(Math.abs(m))}`;
+}
+
+// 过点 p、法向量 n 的平面方程
+function planeText(n, p) {
+  let out = '';
+  ['x', 'y', 'z'].forEach((name, k) => {
+    const c = zeroish(n[k]);
+    if (c === 0) return;
+    const a = Math.abs(c);
+    const coef = Math.abs(a - 1) < 1e-9 ? '' : fmt(a, 3);
+    out += out ? ` ${c < 0 ? '−' : '+'} ${coef}${name}` : `${c < 0 ? '−' : ''}${coef}${name}`;
+  });
+  return `${out} = ${fmt(zeroish(n[0] * p[0] + n[1] * p[1] + n[2] * p[2]), 3)}`;
+}
+
+const CONIC_NAMES = { ellipse: '椭圆', circle: '圆', hyperbola: '双曲线', parabola: '抛物线' };
+const DIRECTRIX_COLOR = '#7a3fc4';
+const ASYMPTOTE_COLOR = '#0f8f9c';
+const FOCAL_COLOR = 0xc0187a;
+
+// 由曲线上的点识别圆锥曲线，并整理出要标注的点、辅助线、左侧面板的内容和悬停时的附加信息。
+// asymOf(conic) 给出 y=f(x) 的渐近线（可省略）。
+function planeGeometry(points, asymOf) {
+  const c = detectConic(points);
+  const features = [];
+  const guides = [];
+  const rows = [];
+  const keyPoints = [];
+  const pt = (p) => `(${fmt(p[0])}, ${fmt(p[1])})`;
+  const showConic = state.toggles.conic;
+  const showAsym = state.toggles.asymptote;
+
+  if (c) {
+    rows.push(['类型', CONIC_NAMES[c.type]]);
+    const tilted = c.axisDir[0] !== 0 && c.axisDir[1] !== 0;
+    if (c.type === 'circle') {
+      rows.push(['圆心', pt(c.center)], ['半径 r', fmt(c.a)]);
+      features.push({ type: 'center', p: c.center, label: '圆心', fixed: true });
+    } else if (c.type === 'parabola') {
+      rows.push(['顶点', pt(c.vertex)], ['焦点 F', pt(c.foci[0])], ['准线', lineText(c.directrices[0].p, c.directrices[0].d)],
+        ['对称轴', lineText(c.vertex, c.axisDir)], ['焦准距 p', fmt(c.p)], ['离心率 e', '1']);
+      features.push({ type: 'vertex', p: c.vertex, fixed: true }, { type: 'focus', p: c.foci[0], label: '焦点 F', fixed: true });
+    } else {
+      const ell = c.type === 'ellipse';
+      rows.push(['中心', pt(c.center)], [ell ? '长半轴 a' : '实半轴 a', fmt(c.a)], [ell ? '短半轴 b' : '虚半轴 b', fmt(c.b)],
+        ['半焦距 c', fmt(c.c)], ['离心率 e', fmt(c.e)], ['焦点 F₁', pt(c.foci[0])], ['焦点 F₂', pt(c.foci[1])]);
+      if (tilted) rows.push([ell ? '长轴倾角' : '实轴倾角', `${fmt((Math.atan2(c.axisDir[1], c.axisDir[0]) * 180) / Math.PI, 4)}°`]);
+      c.asymptotes.forEach((l) => rows.push(['渐近线', lineText(l.p, l.d)]));
+      c.directrices.forEach((l) => rows.push(['准线', lineText(l.p, l.d)]));
+      rows.push(['焦准距 p', fmt(c.p)]);
+      features.push({ type: 'center', p: c.center, fixed: true },
+        { type: 'focus', p: c.foci[0], label: '焦点 F₁', fixed: true }, { type: 'focus', p: c.foci[1], label: '焦点 F₂', fixed: true });
+      c.vertices.forEach((v) => features.push({ type: 'vertex', p: v, fixed: true }));
+    }
+    if (showConic) {
+      c.directrices.forEach((l) => { guides.push({ ...l, color: DIRECTRIX_COLOR, label: '准线' }); keyPoints.push(l.p); });
+      keyPoints.push(...c.foci, ...(c.center ? [c.center] : []), ...c.vertices);
+    }
+    if (showAsym) c.asymptotes.forEach((l) => guides.push({ ...l, color: ASYMPTOTE_COLOR, label: '渐近线' }));
+  }
+
+  for (const a of asymOf ? asymOf(c) : []) {
+    if (a.kind === 'vertical') {
+      rows.push(['竖直渐近线', `x = ${fmt(a.x)}`]);
+      if (showAsym) guides.push({ p: [a.x, 0], d: [0, 1], color: ASYMPTOTE_COLOR, label: '渐近线' });
+    } else {
+      rows.push([a.kind === 'horizontal' ? '水平渐近线' : '斜渐近线', `${lineText([0, a.b], [1, a.k])}（x→${a.side}）`]);
+      if (showAsym) guides.push({ p: [0, a.b], d: [1, a.k], color: ASYMPTOTE_COLOR, label: '渐近线' });
+    }
+  }
+
+  // 悬停时：到焦点的距离（椭圆的和、双曲线的差、抛物线到准线的距离）
+  const hover = (p) => {
+    const out = { rows: [], polylines: [] };
+    if (!c || !showConic) return out;
+    const dist = (q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+    const seg = (q) => out.polylines.push({ pts: [[p[0], p[1], 0], [q[0], q[1], 0]], color: FOCAL_COLOR });
+    if (c.type === 'circle') {
+      out.rows.push(['到圆心的距离', fmt(dist(c.center))]);
+      seg(c.center);
+    } else if (c.type === 'parabola') {
+      const l = c.directrices[0];
+      const t = (p[0] - l.p[0]) * l.d[0] + (p[1] - l.p[1]) * l.d[1];
+      const foot = [l.p[0] + l.d[0] * t, l.p[1] + l.d[1] * t];
+      out.rows.push(['|PF|', fmt(dist(c.foci[0]))], ['到准线的距离', fmt(dist(foot))]);
+      seg(c.foci[0]);
+      seg(foot);
+    } else {
+      const d1 = dist(c.foci[0]);
+      const d2 = dist(c.foci[1]);
+      out.rows.push(['|PF₁|', fmt(d1)], ['|PF₂|', fmt(d2)]);
+      out.rows.push(c.type === 'ellipse' ? ['|PF₁| + |PF₂|', fmt(d1 + d2)] : ['| |PF₁| − |PF₂| |', fmt(Math.abs(d1 - d2))]);
+      seg(c.foci[0]);
+      seg(c.foci[1]);
+    }
+    return out;
+  };
+
+  return { conic: c, features, guides, rows, keyPoints, hover };
+}
+
+// 把显示范围扩大到包含焦点、准线这些关键点（离得太远的不管）
+function expandToInclude(ranges, pts) {
+  return ranges.map(([lo, hi], k) => {
+    const span = hi - lo;
+    let a = lo;
+    let b = hi;
+    for (const p of pts) {
+      const v = p[k];
+      if (!Number.isFinite(v) || v < lo - span || v > hi + span) continue;
+      a = Math.min(a, v - 0.06 * span);
+      b = Math.max(b, v + 0.06 * span);
+    }
+    return [a, b];
+  });
+}
+
+// 平面曲线上一点的切线、法线：补充读数和 T、N 两个箭头
+function addTangentNormal(detail, p, t, n) {
+  detail.rows.push(['切线', lineText(p, t)], ['法线', lineText(p, n)], ['单位法向量', vec(n, 2)]);
+  detail.hover.arrows = [{ dir: [t[0], t[1], 0], color: 0xd62839, name: 'T' }, { dir: [n[0], n[1], 0], color: 0x178a4c, name: 'N' }];
+}
+
 // ---------- 状态 ----------
 
 const state = {
@@ -203,7 +353,7 @@ const state = {
   exprs: [],
   ranges: [],
   params: {}, // 名称 → 数值
-  toggles: { extrema: true, inflection: true, zero: true, curvature: true },
+  toggles: { extrema: true, inflection: true, zero: true, curvature: true, conic: true, asymptote: true },
   showCoords: true,
   color: { curve: 'plain', surface: 'height' },
   uniform: {}, // 每种类型各自记住
@@ -236,7 +386,7 @@ function markersFrom(features, dims, size) {
     .slice(0, 80)
     .map((f) => ({
       p: dims === 2 ? [f.p[0], f.p[1], 0] : f.p,
-      name: FEATURES[f.type].name + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : ''),
+      name: (f.label ?? FEATURES[f.type].name) + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : ''),
       color: FEATURES[f.type].color,
       priority: Object.keys(FEATURES).indexOf(f.type),
       coord: coord(f.p, dims, size),
@@ -256,6 +406,34 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
   let yr = padRange(ry.lo, ry.hi, 0.07);
   if (mode === 'fx') xr = [t0, t1];
   else { const rx = robustRange(A.X); xr = padRange(rx.lo, rx.hi, 0.07); }
+
+  // 参数曲线跨过无穷远（如极坐标下的双曲线）时，相邻采样点会跳到对面，这种线段不连
+  if (mode !== 'fx') {
+    const jump = 0.5 * Math.hypot(xr[1] - xr[0], yr[1] - yr[0]);
+    for (let i = 0; i + 1 < A.T.length; i++) {
+      if (Math.hypot(A.X[i + 1] - A.X[i], A.Y[i + 1] - A.Y[i]) > jump) A.broken[i] = 1;
+    }
+  }
+
+  const inView = [];
+  for (let i = 0; i < A.T.length; i++) {
+    if (A.X[i] >= xr[0] && A.X[i] <= xr[1] && A.Y[i] >= yr[0] && A.Y[i] <= yr[1]) inView.push([A.X[i], A.Y[i]]);
+  }
+  const fOnly = (x) => fns[0](x, P);
+  // 双曲线的渐近线已经由圆锥曲线那边给出，不重复找
+  const geo = planeGeometry(inView, mode === 'fx' ? (c) => (c && c.type === 'hyperbola' ? [] : findAsymptotes(fOnly, A.T, A.Y, A.broken)) : null);
+  // 伸向无穷远的参数曲线（如极坐标下的双曲线、抛物线）：把视野收到焦点和顶点附近
+  const cn = geo.conic;
+  if (mode !== 'fx' && cn && (cn.type === 'hyperbola' || cn.type === 'parabola')) {
+    const mid = cn.type === 'hyperbola' ? cn.center : cn.foci[0];
+    const half = cn.type === 'hyperbola' ? 3.2 * cn.c : 3.5 * cn.p;
+    if (Math.max(xr[1] - xr[0], yr[1] - yr[0]) > 3 * half) {
+      xr = [mid[0] - half, mid[0] + half];
+      yr = [mid[1] - half, mid[1] + half];
+    }
+  }
+  [xr, yr] = expandToInclude([xr, yr], geo.keyPoints);
+  const allFeatures = [...A.features, ...geo.features];
 
   const n = A.T.length;
   const pts = new Float64Array(n * 3);
@@ -292,7 +470,17 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
       hover.polylines.push({ pts: circle, color: 0xf59e0b, dashed: true });
       hover.polylines.push({ pts: [[f.p[0], f.p[1], 0], [cx, cy, 0]], color: 0xf59e0b });
     }
-    return { rows, hover };
+    const out = { rows, hover };
+    if (f.speed > 0 && Number.isFinite(f.speed)) {
+      const tx = f.d1[0] / f.speed;
+      const ty = f.d1[1] / f.speed;
+      const s = Math.sign(f.k) || 1; // 法向量指向曲线弯曲的一侧
+      addTangentNormal(out, f.p, [tx, ty], [-ty * s, tx * s]);
+    }
+    const extra = geo.hover(f.p);
+    rows.push(...extra.rows);
+    hover.polylines.push(...extra.polylines);
+    return out;
   };
 
   return {
@@ -300,11 +488,13 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
       dims: 2, axisNames: MODES[mode].axis,
       bounds: { min: [xr[0], yr[0], 0], max: [xr[1], yr[1], 0] },
       curve: { pts, broken: A.broken, colors },
-      markers: markersFrom(A.features, 2, sizeOf([xr, yr])),
+      guides: geo.guides,
+      markers: markersFrom(allFeatures, 2, sizeOf([xr, yr])),
     },
     size: sizeOf([xr, yr]),
     legend,
-    features: A.features,
+    geometry: geo.rows,
+    features: allFeatures,
     detailAt: detail,
     pickToParam: (pick) => A.T[pick.index],
     featureParam: (f) => f.t,
@@ -326,8 +516,9 @@ function buildSpace(fns, [[t0, t1]], P) {
     const rows = [['t', fmt(t)], ['x', fmt(f.p[0])], ['y', fmt(f.p[1])], ['z', fmt(f.p[2])],
       ['曲率 κ', fmt(f.k)], ['挠率 τ', fmt(f.tau)], ['曲率半径 R', f.k > 1e-12 ? fmt(1 / f.k) : '∞']];
     const hover = { p: f.p, arrows: [], polylines: [] };
-    if (f.T.every(Number.isFinite)) hover.arrows.push({ dir: f.T, color: 0xd62839, name: 'T' });
+    if (f.T.every(Number.isFinite)) { hover.arrows.push({ dir: f.T, color: 0xd62839, name: 'T' }); rows.push(['切向量 T', vec(f.T, 3)]); }
     if (f.N.every(Number.isFinite) && f.k > 1e-9) {
+      rows.push(['主法向量 N', vec(f.N, 3)], ['副法向量 B', vec(f.B, 3)]);
       hover.arrows.push({ dir: f.N, color: 0x178a4c, name: 'N' }, { dir: f.B, color: 0x1e6fd9, name: 'B' });
       const R = 1 / f.k;
       const diag = Math.hypot(b[0][1] - b[0][0], b[1][1] - b[1][0], b[2][1] - b[2][0]);
@@ -451,7 +642,11 @@ function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
     } else rows.push(['u', fmt(u)], ['v', fmt(v)], ['x', fmt(f.p[0])], ['y', fmt(f.p[1])], ['z', fmt(f.p[2])]);
     rows.push(['高斯曲率 K', fmt(f.K)], ['平均曲率 H', fmt(f.H)], ['主曲率 κ₁', fmt(f.k1)], ['主曲率 κ₂', fmt(f.k2)]);
     const hover = { p: f.p, arrows: [] };
-    if (f.n.every(Number.isFinite)) hover.arrows.push({ dir: f.n, color: 0x111827, name: 'n' });
+    if (f.n.every(Number.isFinite)) {
+      hover.arrows.push({ dir: f.n, color: 0x111827, name: 'n' });
+      hover.plane = { n: f.n };
+      rows.push(['单位法向量 n', vec(f.n, 3)], ['切平面', planeText(f.n, f.p)]);
+    }
     return { rows, hover };
   };
 
@@ -488,6 +683,10 @@ function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
   }
   const { colors, legend } = buildCurveColors(K, state.color.curve);
   const diag = Math.hypot(x1 - x0, y1 - y0);
+  const onCurve = [];
+  for (let i = 0; i < total; i++) onCurve.push([pts[3 * i], pts[3 * i + 1]]);
+  const geo = planeGeometry(onCurve, null);
+  const allFeatures = [...A.features, ...geo.features];
 
   const detail = ([px, py]) => {
     const [x, y] = A.project(px, py);
@@ -507,7 +706,13 @@ function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
       for (let i = 0; i <= 160; i++) { const a = (i / 160) * 2 * Math.PI; circle.push([cx + R * Math.cos(a), cy + R * Math.sin(a), 0]); }
       hover.polylines.push({ pts: circle, color: 0xf59e0b, dashed: true }, { pts: [[x, y, 0], [cx, cy, 0]], color: 0xf59e0b });
     }
-    return { rows, hover };
+    const out = { rows, hover };
+    const s = Math.sign(f.k) || 1;
+    addTangentNormal(out, [x, y], [-f.Fy / f.gn, f.Fx / f.gn], [(s * f.Fx) / f.gn, (s * f.Fy) / f.gn]);
+    const extra = geo.hover([x, y]);
+    rows.push(...extra.rows);
+    hover.polylines.push(...extra.polylines);
+    return out;
   };
 
   const b = [[x0, x1], [y0, y1]];
@@ -516,11 +721,13 @@ function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
       dims: 2, axisNames: MODES.imp2.axis,
       bounds: { min: [x0, y0, 0], max: [x1, y1, 0] },
       curve: { pts, broken, colors },
-      markers: markersFrom(A.features, 2, sizeOf(b)),
+      guides: geo.guides,
+      markers: markersFrom(allFeatures, 2, sizeOf(b)),
     },
     size: sizeOf(b),
     legend,
-    features: A.features,
+    geometry: geo.rows,
+    features: allFeatures,
     detailAt: detail,
     pickToParam: (pick) => [pts[3 * pick.index], pts[3 * pick.index + 1]],
     featureParam: (f) => f.p,
@@ -567,7 +774,8 @@ function buildImplicit3(fns, ranges, P) {
     if (!f.n.every(Number.isFinite)) return null;
     const rows = [['x', fmt(p[0])], ['y', fmt(p[1])], ['z', fmt(p[2])],
       ['高斯曲率 K', fmt(f.K)], ['平均曲率 H', fmt(f.H)], ['主曲率 κ₁', fmt(f.k1)], ['主曲率 κ₂', fmt(f.k2)]];
-    return { rows, hover: { p, arrows: [{ dir: f.n, color: 0x111827, name: 'n' }] } };
+    rows.push(['单位法向量 n', vec(f.n, 3)], ['切平面', planeText(f.n, p)]);
+    return { rows, hover: { p, arrows: [{ dir: f.n, color: 0x111827, name: 'n' }], plane: { n: f.n } } };
   };
 
   return {
@@ -648,6 +856,7 @@ function update({ resetCamera = false } = {}) {
   lastGood = state.mode;
   renderLegend(built.legend);
   renderFeatureList(built);
+  renderGeometry(built.geometry);
   renderReadout(null);
 }
 
@@ -681,12 +890,23 @@ function renderReadout(rows, pin = false) {
   const el = $('#readout');
   el.replaceChildren();
   if (!rows) {
-    el.append(h('div', { class: 'readout-empty' }, current && current.model.curve ? '把鼠标移到曲线上，查看该点的切线、曲率和曲率圆' : '把鼠标移到曲面上，查看该点的法向量和曲率'));
+    el.append(h('div', { class: 'readout-empty' }, current && current.model.curve ? '把鼠标移到曲线上，查看该点的切线、法线、曲率和曲率圆' : '把鼠标移到曲面上，查看该点的法向量、切平面和曲率'));
     return;
   }
   const table = h('table');
   for (const [k, v] of rows) table.append(h('tr', {}, h('th', {}, k), h('td', {}, v)));
   el.append(table, h('div', { class: 'readout-hint' }, pin ? '已固定 · 再点一下取消' : '点击可固定这个点'));
+  if (current && !current.model.uniform) el.append(h('div', { class: 'readout-hint' }, '各轴比例不同，垂直关系在图上会变形；勾选“相同比例”可还原'));
+}
+
+function renderGeometry(rows) {
+  const box = $('#geometry');
+  box.replaceChildren();
+  $('#geometry-section').hidden = !(rows && rows.length);
+  if (!rows || !rows.length) return;
+  const table = h('table', { class: 'geo' });
+  for (const [k, v] of rows) table.append(h('tr', {}, h('th', {}, k), h('td', {}, v)));
+  box.append(table);
 }
 
 function renderLegend(legend) {
@@ -718,12 +938,12 @@ function renderFeatureList(built) {
     const meta = FEATURES[f.type];
     let extra = '';
     if (f.type === 'kmax' || f.type === 'kmin') extra = `κ = ${fmt(Math.abs(f.k), 4)}`;
-    list.append(h('li', {
+    list.append(h('li', f.fixed ? { class: 'fixed' } : {
       onclick: () => { pinned = true; showDetail(built.featureParam(f), true); },
       title: '点击在图上定位',
     },
     h('i', { style: `background:${meta.color}` }),
-    h('b', {}, meta.name + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : '')),
+    h('b', {}, (f.label ?? meta.name) + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : '')),
     h('span', {}, coord(f.p, dims, built.size)),
     h('em', {}, extra)));
   }

@@ -83,6 +83,14 @@ input.tex {
   padding: 6px 8px; border-radius: 6px; cursor: pointer; font-variant-numeric: tabular-nums;
 }
 .feat-list li:hover { background: #e9edf3; }
+.feat-list li.fixed { cursor: default; }
+.feat-list li.fixed:hover { background: none; }
+
+table.geo { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+table.geo th { text-align: left; font-weight: 500; color: var(--muted); padding: 5px 10px; white-space: nowrap; }
+table.geo td { text-align: right; padding: 5px 10px; font-weight: 600; font-variant-numeric: tabular-nums; }
+table.geo tr + tr th, table.geo tr + tr td { border-top: 1px solid #eef0f3; }
+.guide-label { font-size: 13px; font-weight: 600; background: rgba(255, 255, 255, 0.85); padding: 0 4px; border-radius: 4px; white-space: nowrap; }
 .feat-list i { width: 10px; height: 10px; border-radius: 50%; }
 .feat-list b { font-weight: 600; }
 .feat-list span { text-align: right; }
@@ -119,10 +127,10 @@ input.tex {
   background: rgba(255, 255, 255, 0.94); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 2px 10px rgba(20, 30, 50, 0.08); pointer-events: none;
 }
-#readout table { border-collapse: collapse; font-size: 16px; }
+#readout table { border-collapse: collapse; font-size: 15px; }
 #readout th { text-align: left; font-weight: 500; color: var(--muted); padding: 1px 14px 1px 0; white-space: nowrap; }
-#readout td { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; min-width: 5.5em; }
-.readout-hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
+#readout td { text-align: right; white-space: nowrap; padding-left: 6px; font-variant-numeric: tabular-nums; font-weight: 600; min-width: 5.5em; }
+.readout-hint { margin-top: 6px; font-size: 12px; color: var(--muted); max-width: 260px; }
 .readout-empty { font-size: 13px; color: var(--muted); max-width: 230px; line-height: 1.5; }
 
 #legend {

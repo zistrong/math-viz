@@ -467,6 +467,33 @@ export class Viewer {
     this.implicitMesh = m;
   }
 
+  // 辅助直线（准线、渐近线）：过点 p、方向 d 的无限长直线，裁到坐标框内画成虚线
+  buildGuides(guides) {
+    const { min, max } = this.tf;
+    for (const gd of guides) {
+      let lo = -Infinity;
+      let hi = Infinity;
+      let visible = true;
+      for (let k = 0; k < 2 && visible; k++) {
+        if (Math.abs(gd.d[k]) < 1e-14) { if (gd.p[k] < min[k] || gd.p[k] > max[k]) visible = false; continue; }
+        const t1 = (min[k] - gd.p[k]) / gd.d[k];
+        const t2 = (max[k] - gd.p[k]) / gd.d[k];
+        lo = Math.max(lo, Math.min(t1, t2));
+        hi = Math.min(hi, Math.max(t1, t2));
+      }
+      if (!visible || !(lo < hi) || !Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+      const at = (t) => [gd.p[0] + gd.d[0] * t, gd.p[1] + gd.d[1] * t, 0];
+      const line = this.fatLines(this.polylineWorld([at(lo), at(hi)]), { color: new THREE.Color(gd.color).getHex(), width: 2, dashed: true });
+      line.position.z = -0.005;
+      this.plotGroup.add(line);
+      if (gd.label) {
+        const o = this.label(gd.label, at(hi - 0.06 * (hi - lo)), 'guide-label');
+        o.element.style.color = gd.color;
+        this.plotGroup.add(o);
+      }
+    }
+  }
+
   // ---- 特征点 ----
 
   buildMarkers(markers, showCoords) {
@@ -534,6 +561,7 @@ export class Viewer {
     this.implicitMesh = null;
     if (model.mesh) this.buildMesh(model.mesh);
     if (model.curve) this.buildCurve(model.curve);
+    if (model.guides) this.buildGuides(model.guides);
     if (model.surface) this.buildSurface(model.surface);
     this.buildMarkers(model.markers, model.showCoords);
     this.setHover(null);
@@ -573,6 +601,21 @@ export class Viewer {
       const a = w.clone().sub(d);
       const b = w.clone().add(d);
       this.hoverGroup.add(this.fatLines([a.x, a.y, a.z, b.x, b.y, b.z], { color: 0xf59e0b, width: 2.4 }));
+    }
+    if (h.plane) {
+      // 切平面：法向量按缩放的倒数变换后，在场景里画一小块半透明的方片
+      const { s } = this.tf;
+      const n = new THREE.Vector3(h.plane.n[0] / s[0], h.plane.n[2] / s[2], -h.plane.n[1] / s[1]).normalize();
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2), new THREE.MeshBasicMaterial({
+        color: 0xf59e0b, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false,
+      }));
+      quad.position.copy(w);
+      quad.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      this.hoverGroup.add(quad);
+      const edge = new THREE.LineSegments(new THREE.EdgesGeometry(quad.geometry), new THREE.LineBasicMaterial({ color: 0xd97706 }));
+      edge.position.copy(quad.position);
+      edge.quaternion.copy(quad.quaternion);
+      this.hoverGroup.add(edge);
     }
     for (const pl of h.polylines || []) {
       this.hoverGroup.add(this.fatLines(this.polylineWorld(pl.pts), { color: pl.color, width: 2, dashed: !!pl.dashed, opacity: 0.9 }));
