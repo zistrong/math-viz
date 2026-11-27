@@ -1,0 +1,847 @@
+import './style.css';
+import 'mathlive';
+import { MathfieldElement } from 'mathlive';
+import { compileTex, compileEquation, evalConstant } from './tex.js';
+import { analyzePlane, analyzeSpace, criticalPoints, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
+import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } from './implicit.js';
+import { Viewer, ramp } from './scene.js';
+
+MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
+MathfieldElement.soundsDirectory = null;
+
+// ---------- 配置 ----------
+
+const MODES = {
+  fx: {
+    label: 'y = f(x)', group: '平面曲线', dims: 2, vars: ['x'], axis: ['x', 'y', ''],
+    fields: [{ label: 'y =' }], ranges: [{ label: 'x' }], uniform: false,
+  },
+  param2: {
+    label: '参数方程', group: '平面曲线', dims: 2, vars: ['t'], axis: ['x', 'y', ''],
+    fields: [{ label: 'x(t) =' }, { label: 'y(t) =' }], ranges: [{ label: 't' }], uniform: true,
+  },
+  polar: {
+    label: '极坐标', group: '平面曲线', dims: 2, vars: ['theta'], axis: ['x', 'y', ''],
+    fields: [{ label: 'r(θ) =' }], ranges: [{ label: 'θ' }], uniform: true,
+  },
+  imp2: {
+    label: '隐式方程', group: '平面曲线', dims: 2, vars: ['x', 'y'], axis: ['x', 'y', ''], equation: true,
+    fields: [{ label: '方程' }], ranges: [{ label: 'x' }, { label: 'y' }], uniform: true,
+  },
+  param3: {
+    label: '空间曲线', group: '空间', dims: 3, vars: ['t'], axis: ['x', 'y', 'z'],
+    fields: [{ label: 'x(t) =' }, { label: 'y(t) =' }, { label: 'z(t) =' }], ranges: [{ label: 't' }], uniform: true,
+  },
+  zxy: {
+    label: 'z = f(x, y)', group: '空间', dims: 3, vars: ['x', 'y'], axis: ['x', 'y', 'z'],
+    fields: [{ label: 'z =' }], ranges: [{ label: 'x' }, { label: 'y' }], uniform: false,
+  },
+  surf: {
+    label: '参数曲面', group: '空间', dims: 3, vars: ['u', 'v'], axis: ['x', 'y', 'z'],
+    fields: [{ label: 'x(u,v) =' }, { label: 'y(u,v) =' }, { label: 'z(u,v) =' }], ranges: [{ label: 'u' }, { label: 'v' }], uniform: true,
+  },
+  imp3: {
+    label: '隐式曲面', group: '空间', dims: 3, vars: ['x', 'y', 'z'], axis: ['x', 'y', 'z'], equation: true,
+    fields: [{ label: '方程' }], ranges: [{ label: 'x' }, { label: 'y' }, { label: 'z' }], uniform: true,
+  },
+};
+
+const isSurfaceMode = (m) => m === 'zxy' || m === 'surf' || m === 'imp3';
+
+const PRESETS = {
+  fx: [
+    { name: '三次函数', exprs: ['x^3-3x'], ranges: [['-2.5', '2.5']] },
+    { name: '正弦', exprs: ['\\sin x'], ranges: [['-2pi', '2pi']] },
+    { name: '带参数的正弦 a·sin(bx)', exprs: ['a\\sin\\left(bx\\right)'], ranges: [['-2pi', '2pi']], params: { a: 1.5, b: 2 } },
+    { name: '钟形曲线', exprs: ['e^{-x^2}'], ranges: [['-3', '3']] },
+    { name: '有理函数', exprs: ['\\frac{x}{1+x^2}'], ranges: [['-5', '5']] },
+    { name: '衰减振荡', exprs: ['e^{-\\frac{x}{4}}\\sin\\left(2x\\right)'], ranges: [['0', '10']] },
+    { name: '正切（有间断点）', exprs: ['\\tan x'], ranges: [['-4', '4']] },
+  ],
+  param2: [
+    { name: '椭圆', exprs: ['2\\cos t', '\\sin t'], ranges: [['0', '2pi']] },
+    { name: '摆线', exprs: ['t-\\sin t', '1-\\cos t'], ranges: [['0', '4pi']] },
+    { name: '星形线', exprs: ['\\cos^3t', '\\sin^3t'], ranges: [['0', '2pi']] },
+    { name: '李萨如图形', exprs: ['\\sin\\left(3t\\right)', '\\sin\\left(2t\\right)'], ranges: [['0', '2pi']] },
+  ],
+  polar: [
+    { name: '心形线', exprs: ['1+\\cos\\theta'], ranges: [['0', '2pi']] },
+    { name: '四叶玫瑰线', exprs: ['\\cos\\left(2\\theta\\right)'], ranges: [['0', '2pi']] },
+    { name: '阿基米德螺线', exprs: ['\\frac{\\theta}{2}'], ranges: [['0', '6pi']] },
+    { name: '双纽线型 r = 1+2cosθ', exprs: ['1+2\\cos\\theta'], ranges: [['0', '2pi']] },
+  ],
+  imp2: [
+    { name: '笛卡尔叶形线', exprs: ['x^3+y^3=3xy'], ranges: [['-3', '3'], ['-3', '3']] },
+    { name: '圆 x²+y²=a²', exprs: ['x^2+y^2=a^2'], ranges: [['-3', '3'], ['-3', '3']], params: { a: 2 } },
+    { name: '椭圆', exprs: ['\\frac{x^2}{4}+y^2=1'], ranges: [['-2.5', '2.5'], ['-1.6', '1.6']] },
+    { name: '双曲线', exprs: ['x^2-y^2=1'], ranges: [['-3', '3'], ['-3', '3']] },
+    { name: '双纽线', exprs: ['\\left(x^2+y^2\\right)^2=4\\left(x^2-y^2\\right)'], ranges: [['-2.4', '2.4'], ['-1.5', '1.5']] },
+    { name: '心形曲线', exprs: ['\\left(x^2+y^2-1\\right)^3=x^2y^3'], ranges: [['-1.5', '1.5'], ['-1.3', '1.5']] },
+    { name: '椭圆曲线 y²=x³−2x+1', exprs: ['y^2=x^3-2x+1'], ranges: [['-2.5', '3'], ['-4', '4']] },
+  ],
+  param3: [
+    { name: '圆柱螺旋线', exprs: ['\\cos t', '\\sin t', '\\frac{t}{4}'], ranges: [['0', '6pi']] },
+    { name: '三叶结', exprs: ['\\sin t+2\\sin\\left(2t\\right)', '\\cos t-2\\cos\\left(2t\\right)', '-\\sin\\left(3t\\right)'], ranges: [['0', '2pi']] },
+    { name: '维维亚尼曲线', exprs: ['1+\\cos t', '\\sin t', '2\\sin\\frac{t}{2}'], ranges: [['0', '4pi']] },
+    { name: '圆锥螺旋线', exprs: ['\\frac{t}{6}\\cos t', '\\frac{t}{6}\\sin t', '\\frac{t}{6}'], ranges: [['0', '8pi']] },
+  ],
+  zxy: [
+    { name: '两峰一谷', exprs: ['\\left(x^2+3y^2\\right)e^{-x^2-y^2}'], ranges: [['-2.5', '2.5'], ['-2.5', '2.5']] },
+    { name: '马鞍面', exprs: ['x^2-y^2'], ranges: [['-2', '2'], ['-2', '2']] },
+    { name: '波浪面', exprs: ['\\sin x\\cos y'], ranges: [['-4', '4'], ['-4', '4']] },
+    { name: '旋转抛物面', exprs: ['x^2+y^2'], ranges: [['-2', '2'], ['-2', '2']] },
+    { name: '猴鞍面', exprs: ['x^3-3xy^2'], ranges: [['-1.5', '1.5'], ['-1.5', '1.5']] },
+  ],
+  surf: [
+    { name: '环面', exprs: ['\\left(2+\\cos u\\right)\\cos v', '\\left(2+\\cos u\\right)\\sin v', '\\sin u'], ranges: [['0', '2pi'], ['0', '2pi']] },
+    { name: '球面', exprs: ['\\sin u\\cos v', '\\sin u\\sin v', '\\cos u'], ranges: [['0', 'pi'], ['0', '2pi']] },
+    { name: '莫比乌斯带', exprs: ['\\left(1+\\frac{u}{2}\\cos\\frac{v}{2}\\right)\\cos v', '\\left(1+\\frac{u}{2}\\cos\\frac{v}{2}\\right)\\sin v', '\\frac{u}{2}\\sin\\frac{v}{2}'], ranges: [['-1', '1'], ['0', '2pi']] },
+    { name: '螺旋面', exprs: ['u\\cos v', 'u\\sin v', '\\frac{v}{2}'], ranges: [['-2', '2'], ['0', '2pi']] },
+    { name: '悬链面', exprs: ['\\cosh u\\cos v', '\\cosh u\\sin v', 'u'], ranges: [['-1.5', '1.5'], ['0', '2pi']] },
+  ],
+  imp3: [
+    { name: '球面', exprs: ['x^2+y^2+z^2=4'], ranges: [['-2.4', '2.4'], ['-2.4', '2.4'], ['-2.4', '2.4']] },
+    { name: '椭球面', exprs: ['\\frac{x^2}{4}+y^2+\\frac{z^2}{2}=1'], ranges: [['-2.2', '2.2'], ['-2.2', '2.2'], ['-2.2', '2.2']] },
+    { name: '单叶双曲面', exprs: ['x^2+y^2-z^2=1'], ranges: [['-3', '3'], ['-3', '3'], ['-2.5', '2.5']] },
+    { name: '双叶双曲面', exprs: ['z^2-x^2-y^2=1'], ranges: [['-3', '3'], ['-3', '3'], ['-3', '3']] },
+    { name: '环面', exprs: ['\\left(x^2+y^2+z^2+3\\right)^2=16\\left(x^2+y^2\\right)'], ranges: [['-3.3', '3.3'], ['-3.3', '3.3'], ['-3.3', '3.3']] },
+    { name: '心形曲面', exprs: ['\\left(x^2+\\frac{9}{4}y^2+z^2-1\\right)^3=x^2z^3+\\frac{9}{80}y^2z^3'], ranges: [['-1.5', '1.5'], ['-1.5', '1.5'], ['-1.5', '1.5']] },
+  ],
+};
+
+// 特征点的名称、颜色、所属的开关
+const FEATURES = {
+  gmax: { name: '最大值', color: '#d62839', group: 'extrema' },
+  gmin: { name: '最小值', color: '#1e6fd9', group: 'extrema' },
+  max: { name: '极大值', color: '#d62839', group: 'extrema' },
+  min: { name: '极小值', color: '#1e6fd9', group: 'extrema' },
+  saddle: { name: '鞍点', color: '#7a3fc4', group: 'extrema' },
+  zmax: { name: '局部最高点', color: '#d62839', group: 'extrema' },
+  zmin: { name: '局部最低点', color: '#1e6fd9', group: 'extrema' },
+  inflection: { name: '拐点', color: '#178a4c', group: 'inflection' },
+  cusp: { name: '尖点', color: '#178a4c', group: 'inflection' },
+  zero: { name: '零点', color: '#5b6573', group: 'zero' },
+  kmax: { name: '曲率极大', color: '#d9730d', group: 'curvature' },
+  kmin: { name: '曲率极小', color: '#0f8f9c', group: 'curvature' },
+};
+
+const TOGGLES = [
+  { key: 'extrema', label: '极值 / 临界点' },
+  { key: 'inflection', label: '拐点 / 尖点' },
+  { key: 'zero', label: '零点' },
+  { key: 'curvature', label: '曲率极值' },
+];
+
+const CURVE_STOPS = ['#2563eb', '#7c3aed', '#db2777', '#f97316'];
+const HEIGHT_STOPS = ['#440154', '#414487', '#2a788e', '#22a884', '#7ad151', '#fde725'];
+const DIVERGING_STOPS = ['#2166ac', '#92c5de', '#f7f7f7', '#f4a582', '#b2182b'];
+const curveRamp = ramp(CURVE_STOPS);
+const heightRamp = ramp(HEIGHT_STOPS);
+const divergingRamp = ramp(DIVERGING_STOPS);
+
+// ---------- 小工具 ----------
+
+const $ = (sel) => document.querySelector(sel);
+const h = (tag, attrs = {}, ...children) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children) el.append(c);
+  return el;
+};
+
+export function fmt(v, digits = 4) {
+  if (!Number.isFinite(v)) return Number.isNaN(v) ? '—' : v > 0 ? '∞' : '−∞';
+  const a = Math.abs(v);
+  if (a < 1e-9) return '0';
+  let s;
+  if (a >= 1e5 || a < 1e-3) s = v.toExponential(Math.max(1, digits - 2)).replace('e+', 'e');
+  else s = String(parseFloat(v.toPrecision(digits)));
+  return s.replace('-', '−');
+}
+// 坐标文字；相对图形尺寸可以忽略的数值噪声显示成 0
+const coord = (p, n, size = 1) => `(${p.slice(0, n).map((v) => fmt(Math.abs(v) < 2e-6 * size ? 0 : v, 3)).join(', ')})`;
+const sizeOf = (b) => Math.hypot(...b.map((q) => q[1] - q[0]));
+
+function percentile(sorted, q) {
+  if (!sorted.length) return NaN;
+  const x = q * (sorted.length - 1);
+  const i = Math.floor(x);
+  const f = x - i;
+  return sorted[i] + (sorted[Math.min(i + 1, sorted.length - 1)] - sorted[i]) * f;
+}
+
+// 显示范围：少数离群的巨大值（极点附近）不应该把整张图压扁
+function robustRange(values) {
+  const v = Array.from(values).filter(Number.isFinite).sort((a, b) => a - b);
+  if (!v.length) return { lo: -1, hi: 1, clipped: false };
+  let lo = v[0];
+  let hi = v[v.length - 1];
+  const p5 = percentile(v, 0.05);
+  const p95 = percentile(v, 0.95);
+  const core = p95 - p5;
+  let clipped = false;
+  if (core > 0 && hi - lo > 8 * core) {
+    const nlo = Math.max(lo, p5 - 1.5 * core);
+    const nhi = Math.min(hi, p95 + 1.5 * core);
+    clipped = nlo > lo || nhi < hi;
+    lo = nlo; hi = nhi;
+  }
+  if (!(hi - lo > 1e-12 * (1 + Math.abs(hi)))) { lo -= 1; hi += 1; }
+  return { lo, hi, clipped };
+}
+
+const padRange = (lo, hi, f) => [lo - (hi - lo) * f, hi + (hi - lo) * f];
+
+// ---------- 状态 ----------
+
+const state = {
+  mode: 'fx',
+  exprs: [],
+  ranges: [],
+  params: {}, // 名称 → 数值
+  toggles: { extrema: true, inflection: true, zero: true, curvature: true },
+  showCoords: true,
+  color: { curve: 'plain', surface: 'height' },
+  uniform: {}, // 每种类型各自记住
+};
+
+let viewer;
+let current = null; // 当前图形的求值函数，供悬停用
+let pinned = false;
+let lastGood = null;
+const fieldEls = [];
+const rangeEls = [];
+
+// ---------- 建模 ----------
+
+function buildCurveColors(K, mode) {
+  if (mode !== 'curvature') return { colors: null, legend: null };
+  const abs = Array.from(K, Math.abs).filter(Number.isFinite).sort((a, b) => a - b);
+  const top = percentile(abs, 0.97) || 1;
+  const colors = new Float32Array(K.length * 3);
+  for (let i = 0; i < K.length; i++) {
+    const c = curveRamp(Math.abs(K[i]) / top);
+    colors.set(c, 3 * i);
+  }
+  return { colors, legend: { title: '曲率 κ', stops: CURVE_STOPS, min: '0', max: `≥ ${fmt(top, 3)}` } };
+}
+
+function markersFrom(features, dims, size) {
+  return features
+    .filter((f) => state.toggles[FEATURES[f.type].group])
+    .slice(0, 80)
+    .map((f) => ({
+      p: dims === 2 ? [f.p[0], f.p[1], 0] : f.p,
+      name: FEATURES[f.type].name + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : ''),
+      color: FEATURES[f.type].color,
+      priority: Object.keys(FEATURES).indexOf(f.type),
+      coord: coord(f.p, dims, size),
+      feature: f,
+    }));
+}
+
+function buildPlane(mode, fns, [[t0, t1]], P) {
+  let r;
+  if (mode === 'fx') r = (t) => [t, fns[0](t, P)];
+  else if (mode === 'param2') r = (t) => [fns[0](t, P), fns[1](t, P)];
+  else r = (t) => { const rr = fns[0](t, P); return [rr * Math.cos(t), rr * Math.sin(t)]; };
+  const A = analyzePlane(r, t0, t1, { kind: mode === 'fx' ? 'fx' : 'param' });
+
+  const ry = robustRange(A.Y);
+  let xr;
+  let yr = padRange(ry.lo, ry.hi, 0.07);
+  if (mode === 'fx') xr = [t0, t1];
+  else { const rx = robustRange(A.X); xr = padRange(rx.lo, rx.hi, 0.07); }
+
+  const n = A.T.length;
+  const pts = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) { pts[3 * i] = A.X[i]; pts[3 * i + 1] = A.Y[i]; }
+  const { colors, legend } = buildCurveColors(A.K, state.color.curve);
+
+  const paramName = mode === 'polar' ? 'θ' : 't';
+  const detail = (t) => {
+    const f = planeFrame(r, t, A.h);
+    if (!Number.isFinite(f.p[0]) || !Number.isFinite(f.p[1])) return null;
+    const k = Math.abs(f.k);
+    const rows = [];
+    if (mode === 'fx') {
+      rows.push(['x', fmt(f.p[0])], ['y', fmt(f.p[1])], ['y′', fmt(f.d1[1])], ['y″', fmt(f.d2[1])]);
+    } else {
+      rows.push([paramName, fmt(t)]);
+      if (mode === 'polar') rows.push(['r', fmt(fns[0](t, P))]);
+      rows.push(['x', fmt(f.p[0])], ['y', fmt(f.p[1])]);
+      rows.push(['切线斜率', Math.abs(f.d1[0]) > 1e-12 * (1 + Math.abs(f.d1[1])) ? fmt(f.d1[1] / f.d1[0]) : '竖直']);
+    }
+    rows.push(['曲率 κ', fmt(k)], ['曲率半径 R', k > 1e-12 ? fmt(1 / k) : '∞']);
+    const hover = { p: [f.p[0], f.p[1], 0], polylines: [] };
+    if (f.speed > 0 && Number.isFinite(f.speed)) hover.tangent = [f.d1[0], f.d1[1], 0];
+    const diag = Math.hypot(xr[1] - xr[0], yr[1] - yr[0]);
+    if (Number.isFinite(k) && k > 1e-12 && 1 / k < 30 * diag) {
+      const R = 1 / k;
+      const s = Math.sign(f.k);
+      const nx = (-f.d1[1] / f.speed) * s;
+      const ny = (f.d1[0] / f.speed) * s;
+      const cx = f.p[0] + nx * R;
+      const cy = f.p[1] + ny * R;
+      const circle = [];
+      for (let i = 0; i <= 160; i++) { const a = (i / 160) * 2 * Math.PI; circle.push([cx + R * Math.cos(a), cy + R * Math.sin(a), 0]); }
+      hover.polylines.push({ pts: circle, color: 0xf59e0b, dashed: true });
+      hover.polylines.push({ pts: [[f.p[0], f.p[1], 0], [cx, cy, 0]], color: 0xf59e0b });
+    }
+    return { rows, hover };
+  };
+
+  return {
+    model: {
+      dims: 2, axisNames: MODES[mode].axis,
+      bounds: { min: [xr[0], yr[0], 0], max: [xr[1], yr[1], 0] },
+      curve: { pts, broken: A.broken, colors },
+      markers: markersFrom(A.features, 2, sizeOf([xr, yr])),
+    },
+    size: sizeOf([xr, yr]),
+    legend,
+    features: A.features,
+    detailAt: detail,
+    pickToParam: (pick) => A.T[pick.index],
+    featureParam: (f) => f.t,
+    note: A.discontinuous && mode === 'fx' ? '函数在此区间内有间断点或无定义的地方，不标注最大值和最小值。' : '',
+  };
+}
+
+function buildSpace(fns, [[t0, t1]], P) {
+  const r = (t) => [fns[0](t, P), fns[1](t, P), fns[2](t, P)];
+  const A = analyzeSpace(r, t0, t1);
+  const n = A.T.length;
+  const comp = (k) => { const a = new Float64Array(n); for (let i = 0; i < n; i++) a[i] = A.P[3 * i + k]; return a; };
+  const b = [0, 1, 2].map((k) => { const q = robustRange(comp(k)); return padRange(q.lo, q.hi, 0.06); });
+  const { colors, legend } = buildCurveColors(A.K, state.color.curve);
+
+  const detail = (t) => {
+    const f = spaceFrame(r, t, A.h);
+    if (!f.p.every(Number.isFinite)) return null;
+    const rows = [['t', fmt(t)], ['x', fmt(f.p[0])], ['y', fmt(f.p[1])], ['z', fmt(f.p[2])],
+      ['曲率 κ', fmt(f.k)], ['挠率 τ', fmt(f.tau)], ['曲率半径 R', f.k > 1e-12 ? fmt(1 / f.k) : '∞']];
+    const hover = { p: f.p, arrows: [], polylines: [] };
+    if (f.T.every(Number.isFinite)) hover.arrows.push({ dir: f.T, color: 0xd62839, name: 'T' });
+    if (f.N.every(Number.isFinite) && f.k > 1e-9) {
+      hover.arrows.push({ dir: f.N, color: 0x178a4c, name: 'N' }, { dir: f.B, color: 0x1e6fd9, name: 'B' });
+      const R = 1 / f.k;
+      const diag = Math.hypot(b[0][1] - b[0][0], b[1][1] - b[1][0], b[2][1] - b[2][0]);
+      if (R < 30 * diag) {
+        const c = [0, 1, 2].map((k) => f.p[k] + f.N[k] * R);
+        const circle = [];
+        for (let i = 0; i <= 160; i++) {
+          const a = (i / 160) * 2 * Math.PI;
+          circle.push([0, 1, 2].map((k) => c[k] - R * Math.cos(a) * f.N[k] + R * Math.sin(a) * f.T[k]));
+        }
+        hover.polylines.push({ pts: circle, color: 0xf59e0b, dashed: true });
+      }
+    }
+    return { rows, hover };
+  };
+
+  return {
+    model: {
+      dims: 3, axisNames: MODES.param3.axis,
+      bounds: { min: b.map((q) => q[0]), max: b.map((q) => q[1]) },
+      curve: { pts: A.P, broken: A.broken, colors },
+      markers: markersFrom(A.features, 3, sizeOf(b)),
+    },
+    size: sizeOf(b),
+    legend,
+    features: A.features,
+    detailAt: detail,
+    pickToParam: (pick) => A.T[pick.index],
+    featureParam: (f) => f.t,
+    note: '',
+  };
+}
+
+function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
+  const S = mode === 'zxy'
+    ? (u, v) => [u, v, fns[0](u, v, P)]
+    : (u, v) => [fns[0](u, v, P), fns[1](u, v, P), fns[2](u, v, P)];
+  const nu = 96;
+  const nv = 96;
+  const hu = (u1 - u0) * 1e-3;
+  const hv = (v1 - v0) * 1e-3;
+  const count = (nu + 1) * (nv + 1);
+  const pts = new Float64Array(count * 3);
+  const Kv = new Float64Array(count);
+  const Hv = new Float64Array(count);
+  const Zv = new Float64Array(count);
+  for (let j = 0; j <= nv; j++) {
+    for (let i = 0; i <= nu; i++) {
+      const q = j * (nu + 1) + i;
+      const f = surfaceFrame(S, u0 + ((u1 - u0) * i) / nu, v0 + ((v1 - v0) * j) / nv, hu, hv);
+      pts.set(f.p, 3 * q);
+      Kv[q] = f.K; Hv[q] = f.H; Zv[q] = f.p[2];
+    }
+  }
+  const comp = (k) => { const a = new Float64Array(count); for (let i = 0; i < count; i++) a[i] = pts[3 * i + k]; return a; };
+  const rz = robustRange(Zv);
+  let b;
+  if (mode === 'zxy') b = [[u0, u1], [v0, v1], padRange(rz.lo, rz.hi, rz.clipped ? 0 : 0.04)];
+  else b = [0, 1, 2].map((k) => { const q = robustRange(comp(k)); return padRange(q.lo, q.hi, 0.04); });
+
+  // 着色
+  const colors = new Float32Array(count * 3);
+  let legend;
+  const cm = state.color.surface;
+  if (cm === 'height') {
+    const [lo, hi] = [rz.lo, rz.hi];
+    for (let q = 0; q < count; q++) colors.set(heightRamp((Zv[q] - lo) / (hi - lo)), 3 * q);
+    legend = { title: '高度 z', stops: HEIGHT_STOPS, min: fmt(lo, 3), max: fmt(hi, 3) };
+  } else {
+    const arr = cm === 'K' ? Kv : Hv;
+    const abs = Array.from(arr, Math.abs).filter(Number.isFinite).sort((x, y) => x - y);
+    const top = percentile(abs, 0.96) || 1;
+    for (let q = 0; q < count; q++) {
+      const c = Number.isFinite(arr[q]) ? divergingRamp(0.5 + (0.5 * arr[q]) / top) : [0.6, 0.6, 0.6];
+      colors.set(c, 3 * q);
+    }
+    legend = { title: cm === 'K' ? '高斯曲率 K' : '平均曲率 H', stops: DIVERGING_STOPS, min: `≤ ${fmt(-top, 3)}`, max: `≥ ${fmt(top, 3)}` };
+  }
+
+  // 特征点：只对 z=f(x,y)
+  const features = [];
+  let note = '';
+  if (mode === 'zxy') {
+    const f2 = (x, y) => fns[0](x, y, P);
+    for (const c of criticalPoints(f2, u0, u1, v0, v1)) features.push({ type: c.type, p: [c.x, c.y, c.z], uv: [c.x, c.y] });
+    let allFinite = true;
+    let iMax = 0;
+    let iMin = 0;
+    for (let q = 0; q < count; q++) {
+      if (!Number.isFinite(Zv[q])) { allFinite = false; break; }
+      if (Zv[q] > Zv[iMax]) iMax = q;
+      if (Zv[q] < Zv[iMin]) iMin = q;
+    }
+    if (allFinite && !rz.clipped && Zv[iMax] - Zv[iMin] > 1e-9 * (1 + Math.abs(Zv[iMax]))) {
+      const du = (u1 - u0) / nu;
+      const dv = (v1 - v0) / nv;
+      for (const [q, local, global] of [[iMax, 'max', 'gmax'], [iMin, 'min', 'gmin']]) {
+        const p = [pts[3 * q], pts[3 * q + 1], pts[3 * q + 2]];
+        // 多个点同高（如周期函数）时，都算作最值
+        const near = features.find((f) => f.type === local && Math.abs(f.p[0] - p[0]) <= 1.5 * du && Math.abs(f.p[1] - p[1]) <= 1.5 * dv);
+        if (near) {
+          const zRef = near.p[2];
+          features.forEach((f) => { if (f.type === local && Math.abs(f.p[2] - zRef) <= 1e-6 * (1 + Math.abs(zRef))) f.type = global; });
+        }
+        else {
+          const i = q % (nu + 1);
+          const j = Math.floor(q / (nu + 1));
+          const onEdge = i === 0 || i === nu || j === 0 || j === nv;
+          if (onEdge) features.push({ type: global, p, uv: [p[0], p[1]], onEdge: true });
+        }
+      }
+    } else if (!allFinite || rz.clipped) note = '函数在此区域内有无定义或趋于无穷的地方，不标注最大值和最小值。';
+  }
+
+  const detail = (u, v) => {
+    const f = surfaceFrame(S, u, v, hu, hv);
+    if (!f.p.every(Number.isFinite)) return null;
+    const rows = [];
+    if (mode === 'zxy') {
+      rows.push(['x', fmt(u)], ['y', fmt(v)], ['z', fmt(f.p[2])], ['∂z/∂x', fmt(f.ru[2])], ['∂z/∂y', fmt(f.rv[2])]);
+    } else rows.push(['u', fmt(u)], ['v', fmt(v)], ['x', fmt(f.p[0])], ['y', fmt(f.p[1])], ['z', fmt(f.p[2])]);
+    rows.push(['高斯曲率 K', fmt(f.K)], ['平均曲率 H', fmt(f.H)], ['主曲率 κ₁', fmt(f.k1)], ['主曲率 κ₂', fmt(f.k2)]);
+    const hover = { p: f.p, arrows: [] };
+    if (f.n.every(Number.isFinite)) hover.arrows.push({ dir: f.n, color: 0x111827, name: 'n' });
+    return { rows, hover };
+  };
+
+  return {
+    model: {
+      dims: 3, axisNames: MODES[mode].axis,
+      bounds: { min: b.map((q) => q[0]), max: b.map((q) => q[1]) },
+      surface: { nu, nv, pts, colors, clip: mode === 'zxy' && rz.clipped },
+      markers: markersFrom(features, 3, sizeOf(b)),
+    },
+    size: sizeOf(b),
+    legend,
+    features,
+    detailAt: (uv) => detail(uv[0], uv[1]),
+    pickToParam: (pick) => [u0 + (u1 - u0) * pick.u, v0 + (v1 - v0) * pick.v],
+    featureParam: (f) => f.uv,
+    note,
+  };
+}
+
+function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
+  const F = (x, y) => fns[0](x, y, P);
+  const A = analyzeImplicit(F, x0, x1, y0, y1);
+  // 把各条折线接成一个数组，折线之间用 broken 断开
+  const total = A.lines.reduce((s, l) => s + l.X.length, 0);
+  const pts = new Float64Array(total * 3);
+  const K = new Float64Array(total);
+  const broken = new Uint8Array(Math.max(0, total - 1));
+  let o = 0;
+  for (const l of A.lines) {
+    for (let i = 0; i < l.X.length; i++) { pts[3 * (o + i)] = l.X[i]; pts[3 * (o + i) + 1] = l.Y[i]; K[o + i] = l.K[i]; }
+    o += l.X.length;
+    if (o < total) broken[o - 1] = 1;
+  }
+  const { colors, legend } = buildCurveColors(K, state.color.curve);
+  const diag = Math.hypot(x1 - x0, y1 - y0);
+
+  const detail = ([px, py]) => {
+    const [x, y] = A.project(px, py);
+    const f = A.frame(x, y);
+    if (!Number.isFinite(f.gn) || !(f.gn > 0)) return null;
+    const k = Math.abs(f.k);
+    const rows = [['x', fmt(x)], ['y', fmt(y)],
+      ['切线斜率', Math.abs(f.Fy) > 1e-12 * (1 + Math.abs(f.Fx)) ? fmt(-f.Fx / f.Fy) : '竖直'],
+      ['曲率 κ', fmt(k)], ['曲率半径 R', k > 1e-12 ? fmt(1 / k) : '∞']];
+    const hover = { p: [x, y, 0], tangent: [-f.Fy, f.Fx, 0], polylines: [] };
+    if (Number.isFinite(k) && k > 1e-12 && 1 / k < 30 * diag) {
+      const R = 1 / k;
+      const s = Math.sign(f.k);
+      const cx = x + (s * f.Fx / f.gn) * R;
+      const cy = y + (s * f.Fy / f.gn) * R;
+      const circle = [];
+      for (let i = 0; i <= 160; i++) { const a = (i / 160) * 2 * Math.PI; circle.push([cx + R * Math.cos(a), cy + R * Math.sin(a), 0]); }
+      hover.polylines.push({ pts: circle, color: 0xf59e0b, dashed: true }, { pts: [[x, y, 0], [cx, cy, 0]], color: 0xf59e0b });
+    }
+    return { rows, hover };
+  };
+
+  const b = [[x0, x1], [y0, y1]];
+  return {
+    model: {
+      dims: 2, axisNames: MODES.imp2.axis,
+      bounds: { min: [x0, y0, 0], max: [x1, y1, 0] },
+      curve: { pts, broken, colors },
+      markers: markersFrom(A.features, 2, sizeOf(b)),
+    },
+    size: sizeOf(b),
+    legend,
+    features: A.features,
+    detailAt: detail,
+    pickToParam: (pick) => [pts[3 * pick.index], pts[3 * pick.index + 1]],
+    featureParam: (f) => f.p,
+    note: total ? '' : '在这个范围内没有找到满足方程的点，试试调整 x、y 的范围。',
+  };
+}
+
+function buildImplicit3(fns, ranges, P) {
+  const F = (x, y, z) => fns[0](x, y, z, P);
+  const min = ranges.map((r) => r[0]);
+  const max = ranges.map((r) => r[1]);
+  const hh = ranges.map((r) => (r[1] - r[0]) * 1e-3);
+  const { positions, index } = polygonize(F, min, max);
+  const n = positions.length / 3;
+  const normals = new Float64Array(n * 3);
+  const Kv = new Float64Array(n);
+  const Hv = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const f = implicitSurfaceFrame(F, [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]], hh);
+    normals.set(f.grad.every(Number.isFinite) ? f.grad : [0, 0, 1], 3 * i);
+    Kv[i] = f.K; Hv[i] = f.H;
+  }
+  const colors = new Float32Array(n * 3);
+  let legend;
+  const cm = state.color.surface;
+  if (cm === 'height') {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < n; i++) { lo = Math.min(lo, positions[3 * i + 2]); hi = Math.max(hi, positions[3 * i + 2]); }
+    if (!(hi > lo)) { lo = min[2]; hi = max[2]; }
+    for (let i = 0; i < n; i++) colors.set(heightRamp((positions[3 * i + 2] - lo) / (hi - lo)), 3 * i);
+    legend = { title: '高度 z', stops: HEIGHT_STOPS, min: fmt(lo, 3), max: fmt(hi, 3) };
+  } else {
+    const arr = cm === 'K' ? Kv : Hv;
+    const abs = Array.from(arr, Math.abs).filter(Number.isFinite).sort((x, y) => x - y);
+    const top = percentile(abs, 0.96) || 1;
+    for (let i = 0; i < n; i++) colors.set(Number.isFinite(arr[i]) ? divergingRamp(0.5 + (0.5 * arr[i]) / top) : [0.6, 0.6, 0.6], 3 * i);
+    legend = { title: cm === 'K' ? '高斯曲率 K' : '平均曲率 H', stops: DIVERGING_STOPS, min: `≤ ${fmt(-top, 3)}`, max: `≥ ${fmt(top, 3)}` };
+  }
+
+  const detail = (p0) => {
+    const p = projectToSurface(F, p0, hh);
+    const f = implicitSurfaceFrame(F, p, hh);
+    if (!f.n.every(Number.isFinite)) return null;
+    const rows = [['x', fmt(p[0])], ['y', fmt(p[1])], ['z', fmt(p[2])],
+      ['高斯曲率 K', fmt(f.K)], ['平均曲率 H', fmt(f.H)], ['主曲率 κ₁', fmt(f.k1)], ['主曲率 κ₂', fmt(f.k2)]];
+    return { rows, hover: { p, arrows: [{ dir: f.n, color: 0x111827, name: 'n' }] } };
+  };
+
+  return {
+    model: {
+      dims: 3, axisNames: MODES.imp3.axis,
+      bounds: { min, max },
+      mesh: { positions, normals, index, colors },
+      markers: [],
+    },
+    size: sizeOf(ranges),
+    legend,
+    features: [],
+    detailAt: detail,
+    pickToParam: (pick) => pick.p,
+    featureParam: (f) => f.p,
+    note: n ? '' : '在这个范围内没有找到满足方程的点，试试调整 x、y、z 的范围。',
+  };
+}
+
+// ---------- 更新流程 ----------
+
+function update({ resetCamera = false } = {}) {
+  const mode = MODES[state.mode];
+  let failed = false;
+
+  // 1. 公式
+  const compiled = state.exprs.map((tex, i) => {
+    const errEl = fieldEls[i].err;
+    try {
+      const c = mode.equation ? compileEquation(tex, mode.vars) : compileTex(tex, mode.vars);
+      errEl.textContent = '';
+      return c;
+    } catch (e) {
+      errEl.textContent = e.message;
+      failed = true;
+      return null;
+    }
+  });
+
+  // 2. 区间
+  const ranges = state.ranges.map(([a, b], i) => {
+    const errEl = rangeEls[i].err;
+    try {
+      const lo = evalConstant(a);
+      const hi = evalConstant(b);
+      if (!(lo < hi)) throw new Error('左端点要小于右端点');
+      errEl.textContent = '';
+      return [lo, hi];
+    } catch (e) {
+      errEl.textContent = e.message;
+      failed = true;
+      return null;
+    }
+  });
+  if (failed) return;
+
+  // 3. 参数滑块
+  const names = [...new Set(compiled.flatMap((c) => c.params))].sort();
+  for (const n of names) if (!(n in state.params)) state.params[n] = 1;
+  renderParams(names);
+  const P = {};
+  for (const n of names) P[n] = state.params[n];
+
+  // 4. 建模并显示
+  const fns = compiled.map((c) => c.fn);
+  let built;
+  if (state.mode === 'imp2') built = buildImplicit2(fns, ranges, P);
+  else if (state.mode === 'imp3') built = buildImplicit3(fns, ranges, P);
+  else if (mode.dims === 2) built = buildPlane(state.mode, fns, ranges, P);
+  else if (state.mode === 'param3') built = buildSpace(fns, ranges, P);
+  else built = buildSurface(state.mode, fns, ranges, P);
+
+  built.model.uniform = state.uniform[state.mode] ?? mode.uniform;
+  built.model.showCoords = state.showCoords;
+  current = built;
+  pinned = false;
+  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== state.mode });
+  lastGood = state.mode;
+  renderLegend(built.legend);
+  renderFeatureList(built);
+  renderReadout(null);
+}
+
+let timer = null;
+const scheduleUpdate = () => { clearTimeout(timer); timer = setTimeout(() => update(), 160); };
+
+// ---------- 悬停 ----------
+
+function showDetail(param, pin) {
+  if (!current) return;
+  const d = param == null ? null : current.detailAt(param);
+  if (!d) { viewer.setHover(null); renderReadout(null); return; }
+  viewer.setHover(d.hover);
+  renderReadout(d.rows, pin);
+}
+
+function onPick(pick, click) {
+  if (!current) return;
+  if (click) {
+    if (pinned) { pinned = false; showDetail(pick ? current.pickToParam(pick) : null, false); }
+    else if (pick) { pinned = true; showDetail(current.pickToParam(pick), true); }
+    return;
+  }
+  if (pinned) return;
+  showDetail(pick ? current.pickToParam(pick) : null, false);
+}
+
+// ---------- 界面 ----------
+
+function renderReadout(rows, pin = false) {
+  const el = $('#readout');
+  el.replaceChildren();
+  if (!rows) {
+    el.append(h('div', { class: 'readout-empty' }, current && current.model.curve ? '把鼠标移到曲线上，查看该点的切线、曲率和曲率圆' : '把鼠标移到曲面上，查看该点的法向量和曲率'));
+    return;
+  }
+  const table = h('table');
+  for (const [k, v] of rows) table.append(h('tr', {}, h('th', {}, k), h('td', {}, v)));
+  el.append(table, h('div', { class: 'readout-hint' }, pin ? '已固定 · 再点一下取消' : '点击可固定这个点'));
+}
+
+function renderLegend(legend) {
+  const el = $('#legend');
+  el.replaceChildren();
+  el.hidden = !legend;
+  if (!legend) return;
+  el.append(
+    h('div', { class: 'legend-title' }, legend.title),
+    h('div', { class: 'legend-bar', style: `background: linear-gradient(to right, ${legend.stops.join(',')})` }),
+    h('div', { class: 'legend-ends' }, h('span', {}, legend.min), h('span', {}, legend.max)),
+  );
+}
+
+function renderFeatureList(built) {
+  const el = $('#features');
+  el.replaceChildren();
+  const dims = built.model.dims;
+  const shown = built.features.filter((f) => state.toggles[FEATURES[f.type].group]);
+  if (built.note) el.append(h('p', { class: 'note' }, built.note));
+  if (!shown.length) {
+    el.append(h('p', { class: 'muted' }, built.model.mesh || state.mode === 'surf'
+      ? '这类曲面不标注特征点，可以用曲率着色和鼠标悬停查看各点的曲率。'
+      : '当前范围内没有找到要标注的特征点。'));
+    return;
+  }
+  const list = h('ul', { class: 'feat-list' });
+  for (const f of shown) {
+    const meta = FEATURES[f.type];
+    let extra = '';
+    if (f.type === 'kmax' || f.type === 'kmin') extra = `κ = ${fmt(Math.abs(f.k), 4)}`;
+    list.append(h('li', {
+      onclick: () => { pinned = true; showDetail(built.featureParam(f), true); },
+      title: '点击在图上定位',
+    },
+    h('i', { style: `background:${meta.color}` }),
+    h('b', {}, meta.name + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : '')),
+    h('span', {}, coord(f.p, dims, built.size)),
+    h('em', {}, extra)));
+  }
+  el.append(list);
+}
+
+let paramNames = '';
+function renderParams(names) {
+  const key = names.join(',');
+  const box = $('#params');
+  if (key === paramNames) return;
+  paramNames = key;
+  box.replaceChildren();
+  $('#params-section').hidden = !names.length;
+  for (const n of names) {
+    const out = h('output', {}, fmt(state.params[n], 3));
+    const slider = h('input', {
+      type: 'range', min: '-5', max: '5', step: '0.05', value: String(state.params[n]),
+      oninput: (e) => { state.params[n] = Number(e.target.value); out.textContent = fmt(state.params[n], 3); update(); },
+    });
+    box.append(h('label', { class: 'param' }, h('span', {}, `${n} =`), slider, out));
+  }
+}
+
+function renderFields() {
+  const mode = MODES[state.mode];
+  const box = $('#fields');
+  box.replaceChildren();
+  fieldEls.length = 0;
+  mode.fields.forEach((f, i) => {
+    const mf = new MathfieldElement();
+    mf.mathVirtualKeyboardPolicy = 'manual';
+    mf.value = state.exprs[i];
+    const raw = h('input', { class: 'tex', type: 'text', spellcheck: 'false', value: state.exprs[i], 'aria-label': `${f.label} 的 TeX 源码` });
+    const err = h('div', { class: 'err' });
+    mf.addEventListener('input', () => { state.exprs[i] = mf.value; raw.value = mf.value; scheduleUpdate(); });
+    raw.addEventListener('input', () => {
+      state.exprs[i] = raw.value;
+      mf.setValue(raw.value, { silenceNotifications: true });
+      scheduleUpdate();
+    });
+    box.append(h('div', { class: 'field' }, h('div', { class: 'field-row' }, h('span', { class: mode.equation ? 'field-label plain' : 'field-label' }, f.label), mf), raw, err));
+    fieldEls.push({ mf, raw, err });
+  });
+
+  const rbox = $('#ranges');
+  rbox.replaceChildren();
+  rangeEls.length = 0;
+  mode.ranges.forEach((r, i) => {
+    const err = h('div', { class: 'err' });
+    const mk = (j) => h('input', {
+      type: 'text', value: state.ranges[i][j], spellcheck: 'false',
+      oninput: (e) => { state.ranges[i][j] = e.target.value; scheduleUpdate(); },
+    });
+    rbox.append(h('div', { class: 'range' }, h('span', {}, `${r.label} ∈ [`), mk(0), h('span', {}, ','), mk(1), h('span', {}, ']')), err);
+    rangeEls.push({ err });
+  });
+}
+
+function loadPreset(index) {
+  const p = PRESETS[state.mode][index];
+  state.exprs = [...p.exprs];
+  state.ranges = p.ranges.map((r) => [...r]);
+  state.params = { ...(p.params || {}) };
+  paramNames = '\u0000';
+  renderFields();
+  update({ resetCamera: true });
+}
+
+function setMode(mode) {
+  state.mode = mode;
+  document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
+  const sel = $('#preset');
+  sel.replaceChildren(...PRESETS[mode].map((p, i) => h('option', { value: String(i) }, p.name)));
+  const isSurface = isSurfaceMode(mode);
+  const cs = $('#color');
+  cs.replaceChildren(...(isSurface
+    ? [['height', '按高度'], ['K', '按高斯曲率 K'], ['H', '按平均曲率 H']]
+    : [['plain', '单色'], ['curvature', '按曲率大小']]
+  ).map(([v, t]) => h('option', { value: v }, t)));
+  cs.value = isSurface ? state.color.surface : state.color.curve;
+  $('#uniform').checked = state.uniform[mode] ?? MODES[mode].uniform;
+  loadPreset(0);
+}
+
+function init() {
+  viewer = new Viewer($('#view'), { onPick });
+
+  const modes = $('#modes');
+  let group = '';
+  for (const [key, m] of Object.entries(MODES)) {
+    if (m.group !== group) { group = m.group; modes.append(h('div', { class: 'mode-group' }, group)); }
+    modes.append(h('button', { type: 'button', 'data-mode': key, onclick: () => setMode(key) }, m.label));
+  }
+
+  $('#preset').addEventListener('change', (e) => loadPreset(Number(e.target.value)));
+
+  const toggles = $('#toggles');
+  for (const t of TOGGLES) {
+    toggles.append(h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.toggles[t.key] = e.target.checked; update(); } }), t.label));
+  }
+  toggles.append(h('label', { class: 'check' },
+    h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.showCoords = e.target.checked; update(); } }), '标注里显示坐标'));
+
+  $('#color').addEventListener('change', (e) => {
+    const isSurface = isSurfaceMode(state.mode);
+    state.color[isSurface ? 'surface' : 'curve'] = e.target.value;
+    update();
+  });
+  $('#uniform').addEventListener('change', (e) => { state.uniform[state.mode] = e.target.checked; update({ resetCamera: true }); });
+  $('#reset').addEventListener('click', () => viewer.resetCamera());
+  $('#fullscreen').addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else $('#stage').requestFullscreen();
+  });
+
+  setMode('fx');
+}
+
+init();

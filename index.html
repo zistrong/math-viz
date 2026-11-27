@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>曲线与曲面演示</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="panel">
+        <h1>曲线与曲面演示</h1>
+
+        <section>
+          <div id="modes"></div>
+        </section>
+
+        <section>
+          <label class="row">
+            <span class="row-label">示例</span>
+            <select id="preset"></select>
+          </label>
+        </section>
+
+        <section>
+          <h2>公式</h2>
+          <div id="fields"></div>
+          <div id="ranges"></div>
+          <p class="muted small">上面一行直接编辑公式，下面一行是对应的 TeX 源码，两边都可以改。公式里多出来的字母（如 a、b）会变成可拖动的参数。隐式方程直接写成等式，如 x^2+y^2=1。</p>
+        </section>
+
+        <section id="params-section" hidden>
+          <h2>参数</h2>
+          <div id="params"></div>
+        </section>
+
+        <section>
+          <h2>显示</h2>
+          <div id="toggles"></div>
+          <label class="row">
+            <span class="row-label">着色</span>
+            <select id="color"></select>
+          </label>
+          <label class="check"><input type="checkbox" id="uniform" />各坐标轴用相同比例</label>
+        </section>
+
+        <section>
+          <h2>特征点</h2>
+          <div id="features"></div>
+        </section>
+      </aside>
+
+      <main id="stage">
+        <div id="view"></div>
+        <div id="toolbar">
+          <button type="button" id="reset">重置视角</button>
+          <button type="button" id="fullscreen">全屏</button>
+        </div>
+        <div id="readout"></div>
+        <div id="legend" hidden></div>
+        <div id="hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

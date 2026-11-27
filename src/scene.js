@@ -1,0 +1,638 @@
+// three.js 场景：坐标轴、曲线、曲面、特征点标注、悬停辅助图形。
+// 数学坐标 (x,y,z) → 场景坐标：二维 (x,y,0)；三维 (x,z,-y)，让数学里的 z 轴朝上。
+
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+
+// 颜色渐变：返回 t∈[0,1] → [r,g,b]（线性色彩空间，可直接写进顶点颜色）
+export function ramp(stops) {
+  const cols = stops.map((s) => new THREE.Color(s));
+  return (t) => {
+    if (!(t >= 0)) t = 0;
+    if (t > 1) t = 1;
+    const x = t * (cols.length - 1);
+    const i = Math.min(cols.length - 2, Math.floor(x));
+    const f = x - i;
+    const a = cols[i];
+    const b = cols[i + 1];
+    return [a.r + (b.r - a.r) * f, a.g + (b.g - a.g) * f, a.b + (b.b - a.b) * f];
+  };
+}
+
+export function niceTicks(min, max, count) {
+  const span = max - min;
+  if (!(span > 0)) return [min];
+  const raw = span / count;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / mag;
+  const step = (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * mag;
+  const out = [];
+  for (let k = Math.ceil(min / step - 1e-9); k * step <= max + step * 1e-9; k++) out.push(k * step);
+  return out;
+}
+
+export function fmtTick(v) {
+  if (Math.abs(v) < 1e-12) return '0';
+  const a = Math.abs(v);
+  if (a >= 1e5 || a < 1e-3) return v.toExponential(1).replace('e+', 'e');
+  return String(parseFloat(v.toPrecision(6)));
+}
+
+const GRID = 0xe2e6eb;
+const FRAME = 0xb6bdc7;
+const AXIS = 0x39424e;
+
+export class Viewer {
+  constructor(el, { onPick }) {
+    this.el = el;
+    this.onPick = onPick;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setClearColor(0xffffff);
+    this.renderer.localClippingEnabled = true;
+    el.appendChild(this.renderer.domElement);
+
+    this.labels = new CSS2DRenderer();
+    this.labels.domElement.className = 'label-layer';
+    el.appendChild(this.labels.domElement);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(38, 1, 0.05, 500);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.12;
+    this.controls.minDistance = 1;
+    this.controls.maxDistance = 150;
+    this.controls.addEventListener('change', () => { this.dirty = true; });
+    this.featLabels = [];
+    this.dirty = false;
+    this.frame = 0;
+
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.5));
+    this.light = new THREE.DirectionalLight(0xffffff, 1.6);
+    this.scene.add(this.light);
+
+    this.axesGroup = new THREE.Group();
+    this.plotGroup = new THREE.Group();
+    this.markerGroup = new THREE.Group();
+    this.hoverGroup = new THREE.Group();
+    this.scene.add(this.axesGroup, this.plotGroup, this.markerGroup, this.hoverGroup);
+
+    this.model = null;
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = null;
+    this.pickQueued = false;
+    this.down = null;
+
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointermove', (e) => {
+      this.pointer = { x: e.offsetX, y: e.offsetY, buttons: e.buttons };
+      if (!this.pickQueued) {
+        this.pickQueued = true;
+        requestAnimationFrame(() => { this.pickQueued = false; this.pick(false); });
+      }
+    });
+    dom.addEventListener('pointerleave', () => { this.pointer = null; this.onPick(null, false); });
+    dom.addEventListener('pointerdown', (e) => { this.down = { x: e.offsetX, y: e.offsetY }; });
+    dom.addEventListener('pointerup', (e) => {
+      const d = this.down;
+      this.down = null;
+      if (d && Math.hypot(e.offsetX - d.x, e.offsetY - d.y) < 5) {
+        this.pointer = { x: e.offsetX, y: e.offsetY, buttons: 0 };
+        this.pick(true);
+      }
+    });
+
+    new ResizeObserver(() => this.resize()).observe(el);
+    this.resize();
+    const loop = () => {
+      requestAnimationFrame(loop);
+      this.controls.update();
+      this.light.position.copy(this.camera.position);
+      this.renderer.render(this.scene, this.camera);
+      this.labels.render(this.scene, this.camera);
+      this.frame++;
+      if (this.dirty && this.frame % 3 === 0) { this.dirty = false; this.declutter(); }
+    };
+    loop();
+  }
+
+  resize() {
+    const w = this.el.clientWidth || 1;
+    const h = this.el.clientHeight || 1;
+    this.renderer.setSize(w, h);
+    this.labels.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.dirty = true;
+  }
+
+  clear(group) {
+    group.traverse((o) => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material) o.material.dispose();
+      if (o.isCSS2DObject && o.element.parentNode) o.element.parentNode.removeChild(o.element);
+    });
+    group.clear();
+  }
+
+  // ---- 坐标变换 ----
+
+  setFrame(model) {
+    const { min, max } = model.bounds;
+    const size = [0, 1, 2].map((k) => Math.max(max[k] - min[k], 1e-12));
+    const center = [0, 1, 2].map((k) => (max[k] + min[k]) / 2);
+    let s;
+    if (model.dims === 2) {
+      if (model.uniform) { const u = Math.min(10 / size[0], 6.4 / size[1]); s = [u, u, 1]; }
+      else s = [10 / size[0], 6.4 / size[1], 1];
+    } else if (model.uniform) {
+      const u = 10 / Math.max(size[0], size[1], size[2]);
+      s = [u, u, u];
+    } else s = [10 / size[0], 10 / size[1], 6.5 / size[2]];
+    this.tf = { s, center, dims: model.dims, min, max };
+  }
+
+  toWorld(p, out = new THREE.Vector3()) {
+    const { s, center, dims } = this.tf;
+    const x = (p[0] - center[0]) * s[0];
+    const y = (p[1] - center[1]) * s[1];
+    if (dims === 2) return out.set(x, y, 0);
+    return out.set(x, (p[2] - center[2]) * s[2], -y);
+  }
+
+  fromWorld(w) {
+    const { s, center, dims } = this.tf;
+    if (dims === 2) return [w.x / s[0] + center[0], w.y / s[1] + center[1], 0];
+    return [w.x / s[0] + center[0], -w.z / s[1] + center[1], w.y / s[2] + center[2]];
+  }
+
+  dirToWorld(d, out = new THREE.Vector3()) {
+    const { s, dims } = this.tf;
+    if (dims === 2) out.set(d[0] * s[0], d[1] * s[1], 0);
+    else out.set(d[0] * s[0], d[2] * s[2], -d[1] * s[1]);
+    return out.normalize();
+  }
+
+  // ---- 基础图元 ----
+
+  thinLines(dataSegments, color, opacity = 1) {
+    const pos = new Float32Array(dataSegments.length * 3);
+    const v = new THREE.Vector3();
+    dataSegments.forEach((p, i) => { this.toWorld(p, v); pos[3 * i] = v.x; pos[3 * i + 1] = v.y; pos[3 * i + 2] = v.z; });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity }));
+  }
+
+  fatLines(worldPairs, { color = 0x000000, width = 3, colors = null, dashed = false, opacity = 1 } = {}) {
+    const g = new LineSegmentsGeometry();
+    g.setPositions(worldPairs);
+    if (colors) g.setColors(colors);
+    const m = new LineMaterial({
+      color: colors ? 0xffffff : color, linewidth: width, vertexColors: !!colors,
+      dashed, dashSize: 0.25, gapSize: 0.15, transparent: opacity < 1, opacity,
+    });
+    const line = new LineSegments2(g, m);
+    if (dashed) line.computeLineDistances();
+    return line;
+  }
+
+  polylineWorld(dataPts) {
+    const out = [];
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    for (let i = 0; i + 1 < dataPts.length; i++) {
+      this.toWorld(dataPts[i], a);
+      this.toWorld(dataPts[i + 1], b);
+      out.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+    return out;
+  }
+
+  label(text, dataPos, cls, offset = null, center = null) {
+    const el = document.createElement('div');
+    el.className = cls;
+    el.textContent = text;
+    const o = new CSS2DObject(el);
+    this.toWorld(dataPos, o.position);
+    if (offset) o.position.add(offset);
+    if (center) o.center.set(center[0], center[1]);
+    return o;
+  }
+
+  // ---- 坐标轴 ----
+
+  buildAxes(model) {
+    this.clear(this.axesGroup);
+    const { min, max } = this.tf;
+    const names = model.axisNames;
+    const g = this.axesGroup;
+    if (model.dims === 2) {
+      const xt = niceTicks(min[0], max[0], 9);
+      const yt = niceTicks(min[1], max[1], 6);
+      const grid = [];
+      xt.forEach((x) => grid.push([x, min[1], 0], [x, max[1], 0]));
+      yt.forEach((y) => grid.push([min[0], y, 0], [max[0], y, 0]));
+      g.add(this.thinLines(grid, GRID));
+      g.add(this.thinLines([
+        [min[0], min[1], 0], [max[0], min[1], 0], [max[0], min[1], 0], [max[0], max[1], 0],
+        [max[0], max[1], 0], [min[0], max[1], 0], [min[0], max[1], 0], [min[0], min[1], 0],
+      ], FRAME));
+      const x0 = min[0] <= 0 && max[0] >= 0 ? 0 : min[0];
+      const y0 = min[1] <= 0 && max[1] >= 0 ? 0 : min[1];
+      const ax = this.fatLines(this.polylineWorld([[min[0], y0, 0], [max[0], y0, 0]]).concat(this.polylineWorld([[x0, min[1], 0], [x0, max[1], 0]])), { color: AXIS, width: 1.6 });
+      ax.position.z = -0.01;
+      g.add(ax);
+      const crossing = x0 === 0 && y0 === 0;
+      xt.forEach((x) => { if (!(crossing && Math.abs(x) < 1e-12)) g.add(this.label(fmtTick(x), [x, y0, 0], 'tick tick-below', null, [0.5, 0])); });
+      yt.forEach((y) => { if (!(crossing && Math.abs(y) < 1e-12)) g.add(this.label(fmtTick(y), [x0, y, 0], 'tick tick-left', null, [1, 0.5])); });
+      if (crossing) g.add(this.label('O', [0, 0, 0], 'tick tick-origin', null, [1, 0]));
+      g.add(this.label(names[0], [max[0], y0, 0], 'axis-name', new THREE.Vector3(0.35, 0, 0)));
+      g.add(this.label(names[1], [x0, max[1], 0], 'axis-name', new THREE.Vector3(0, 0.35, 0)));
+      return;
+    }
+
+    const xt = niceTicks(min[0], max[0], 6);
+    const yt = niceTicks(min[1], max[1], 6);
+    const zt = niceTicks(min[2], max[2], 5);
+    const grid = [];
+    // 底面
+    xt.forEach((x) => grid.push([x, min[1], min[2]], [x, max[1], min[2]]));
+    yt.forEach((y) => grid.push([min[0], y, min[2]], [max[0], y, min[2]]));
+    // 两面后墙：x = xmin 和 y = ymax
+    zt.forEach((z) => grid.push([min[0], min[1], z], [min[0], max[1], z], [min[0], max[1], z], [max[0], max[1], z]));
+    yt.forEach((y) => grid.push([min[0], y, min[2]], [min[0], y, max[2]]));
+    xt.forEach((x) => grid.push([x, max[1], min[2]], [x, max[1], max[2]]));
+    g.add(this.thinLines(grid, GRID));
+    const c = (i, j, k) => [i ? max[0] : min[0], j ? max[1] : min[1], k ? max[2] : min[2]];
+    const edges = [];
+    for (const [a, b] of [
+      [[0, 0, 0], [1, 0, 0]], [[0, 1, 0], [1, 1, 0]], [[0, 0, 1], [1, 0, 1]], [[0, 1, 1], [1, 1, 1]],
+      [[0, 0, 0], [0, 1, 0]], [[1, 0, 0], [1, 1, 0]], [[0, 0, 1], [0, 1, 1]], [[1, 0, 1], [1, 1, 1]],
+      [[0, 0, 0], [0, 0, 1]], [[1, 0, 0], [1, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 1, 0], [1, 1, 1]],
+    ]) edges.push(c(...a), c(...b));
+    g.add(this.thinLines(edges, FRAME));
+
+    const ox = new THREE.Vector3(0, -0.15, 0.55); // x 轴刻度：沿 y=ymin 这条边，往外挪一点
+    const oy = new THREE.Vector3(0.55, -0.15, 0);
+    const oz = new THREE.Vector3(-0.4, 0, 0.4);
+    xt.forEach((x) => g.add(this.label(fmtTick(x), [x, min[1], min[2]], 'tick', ox)));
+    yt.forEach((y) => g.add(this.label(fmtTick(y), [max[0], y, min[2]], 'tick', oy)));
+    zt.forEach((z) => g.add(this.label(fmtTick(z), [min[0], min[1], z], 'tick', oz)));
+    // 三条坐标轴：过原点（原点不在范围内时贴着最小值那一侧），正方向带箭头
+    const o = [0, 1, 2].map((k) => (min[k] <= 0 && max[k] >= 0 ? 0 : min[k]));
+    const pairs = [];
+    for (let k = 0; k < 3; k++) {
+      const a = [...o];
+      const b = [...o];
+      a[k] = min[k];
+      b[k] = max[k];
+      const unit = [0, 0, 0];
+      unit[k] = 1;
+      const dir = this.dirToWorld(unit);
+      const wa = this.toWorld(a);
+      const tip = this.toWorld(b).add(dir.clone().multiplyScalar(0.9));
+      pairs.push(wa.x, wa.y, wa.z, tip.x, tip.y, tip.z);
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.36, 16), new THREE.MeshBasicMaterial({ color: AXIS }));
+      cone.position.copy(tip);
+      cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      g.add(cone);
+      const name = this.label(names[k], [0, 0, 0], 'axis-name');
+      name.position.copy(tip).add(dir.multiplyScalar(0.45));
+      g.add(name);
+    }
+    g.add(this.fatLines(pairs, { color: AXIS, width: 2.2 }));
+    if (o.every((v) => v === 0)) g.add(this.label('O', o, 'tick tick-origin', null, [1, 0]));
+  }
+
+  // ---- 曲线 ----
+
+  buildCurve(curve) {
+    const { pts, broken, colors } = curve;
+    const n = pts.length / 3;
+    const { min, max, dims } = this.tf;
+    const pos = [];
+    const col = colors ? [] : null;
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const pa = [0, 0, 0];
+    const pb = [0, 0, 0];
+    for (let i = 0; i + 1 < n; i++) {
+      if (broken[i]) continue;
+      // 把线段裁剪到坐标框内（Liang–Barsky）
+      let s0 = 0;
+      let s1 = 1;
+      let visible = true;
+      for (let k = 0; k < dims && visible; k++) {
+        const p0 = pts[3 * i + k];
+        const d = pts[3 * i + 3 + k] - p0;
+        if (d === 0) { if (p0 < min[k] || p0 > max[k]) visible = false; continue; }
+        let lo = (min[k] - p0) / d;
+        let hi = (max[k] - p0) / d;
+        if (lo > hi) [lo, hi] = [hi, lo];
+        s0 = Math.max(s0, lo);
+        s1 = Math.min(s1, hi);
+        if (s0 > s1) visible = false;
+      }
+      if (!visible) continue;
+      for (let k = 0; k < 3; k++) {
+        const p0 = pts[3 * i + k];
+        const d = pts[3 * i + 3 + k] - p0;
+        pa[k] = p0 + d * s0;
+        pb[k] = p0 + d * s1;
+      }
+      this.toWorld(pa, a);
+      this.toWorld(pb, b);
+      pos.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      if (col) col.push(colors[3 * i], colors[3 * i + 1], colors[3 * i + 2], colors[3 * i + 3], colors[3 * i + 4], colors[3 * i + 5]);
+    }
+    if (pos.length) this.plotGroup.add(this.fatLines(pos, { color: 0x1d5fd1, width: 3.6, colors: col }));
+
+    // 悬停拾取用的场景坐标
+    this.pickPts = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const ok = Number.isFinite(pts[3 * i]) && Number.isFinite(pts[3 * i + 1]) && Number.isFinite(pts[3 * i + 2]);
+      if (!ok) { this.pickPts[3 * i] = NaN; continue; }
+      this.toWorld([pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], a);
+      this.pickPts[3 * i] = a.x; this.pickPts[3 * i + 1] = a.y; this.pickPts[3 * i + 2] = a.z;
+    }
+  }
+
+  // ---- 曲面 ----
+
+  buildSurface(surface) {
+    const { nu, nv, pts, colors, clip } = surface;
+    const count = (nu + 1) * (nv + 1);
+    const pos = new Float32Array(count * 3);
+    const uv = new Float32Array(count * 2);
+    const ok = new Uint8Array(count);
+    const v = new THREE.Vector3();
+    for (let j = 0; j <= nv; j++) {
+      for (let i = 0; i <= nu; i++) {
+        const q = j * (nu + 1) + i;
+        uv[2 * q] = i / nu;
+        uv[2 * q + 1] = j / nv;
+        const p = [pts[3 * q], pts[3 * q + 1], pts[3 * q + 2]];
+        if (p.every(Number.isFinite)) {
+          ok[q] = 1;
+          this.toWorld(p, v);
+          pos[3 * q] = v.x; pos[3 * q + 1] = v.y; pos[3 * q + 2] = v.z;
+        }
+      }
+    }
+    const index = [];
+    for (let j = 0; j < nv; j++) {
+      for (let i = 0; i < nu; i++) {
+        const a = j * (nu + 1) + i;
+        const b = a + 1;
+        const c = a + nu + 1;
+        const d = c + 1;
+        if (ok[a] && ok[b] && ok[d]) index.push(a, b, d);
+        if (ok[a] && ok[d] && ok[c]) index.push(a, d, c);
+      }
+    }
+    const planes = [];
+    if (clip) {
+      const top = this.toWorld([0, 0, this.tf.max[2]], v).y;
+      const bottom = this.toWorld([0, 0, this.tf.min[2]], v).y;
+      planes.push(new THREE.Plane(new THREE.Vector3(0, -1, 0), top), new THREE.Plane(new THREE.Vector3(0, 1, 0), -bottom));
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    g.setIndex(index);
+    g.computeVertexNormals();
+    const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
+      vertexColors: true, side: THREE.DoubleSide, clippingPlanes: planes,
+      polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    }));
+    this.plotGroup.add(mesh);
+    this.surfaceMesh = mesh;
+    this.clipRange = clip ? [planes[1].constant * -1, planes[0].constant] : null;
+
+    // 参数网格线
+    const lines = [];
+    const stepU = Math.max(1, Math.round(nu / 18));
+    const stepV = Math.max(1, Math.round(nv / 18));
+    const seg = (a, b) => { if (ok[a] && ok[b]) lines.push(pos[3 * a], pos[3 * a + 1], pos[3 * a + 2], pos[3 * b], pos[3 * b + 1], pos[3 * b + 2]); };
+    for (let j = 0; j <= nv; j += stepV) for (let i = 0; i < nu; i++) seg(j * (nu + 1) + i, j * (nu + 1) + i + 1);
+    for (let i = 0; i <= nu; i += stepU) for (let j = 0; j < nv; j++) seg(j * (nu + 1) + i, (j + 1) * (nu + 1) + i);
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lines), 3));
+    this.plotGroup.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x1b2430, transparent: true, opacity: 0.28, clippingPlanes: planes })));
+  }
+
+  // 隐式曲面：三角网格 + 梯度方向的法向量（数学坐标）
+  buildMesh(mesh) {
+    const { positions, normals, index, colors } = mesh;
+    const n = positions.length / 3;
+    const { s } = this.tf;
+    const pos = new Float32Array(n * 3);
+    const nor = new Float32Array(n * 3);
+    const v = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      this.toWorld([positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]], v);
+      pos[3 * i] = v.x; pos[3 * i + 1] = v.y; pos[3 * i + 2] = v.z;
+      // 各轴缩放不同时，法向量要按缩放的倒数变换
+      v.set(normals[3 * i] / s[0], normals[3 * i + 2] / s[2], -normals[3 * i + 1] / s[1]).normalize();
+      nor[3 * i] = v.x; nor[3 * i + 1] = v.y; nor[3 * i + 2] = v.z;
+    }
+    // 让三角形的绕向和法向量一致，双面光照才正确
+    const idx = Uint32Array.from(index);
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    for (let t = 0; t < idx.length; t += 3) {
+      a.fromArray(pos, 3 * idx[t]);
+      b.fromArray(pos, 3 * idx[t + 1]).sub(a);
+      c.fromArray(pos, 3 * idx[t + 2]).sub(a);
+      b.cross(c);
+      const q = 3 * idx[t];
+      if (b.x * nor[q] + b.y * nor[q + 1] + b.z * nor[q + 2] < 0) { const tmp = idx[t + 1]; idx[t + 1] = idx[t + 2]; idx[t + 2] = tmp; }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+    this.plotGroup.add(m);
+    this.implicitMesh = m;
+  }
+
+  // ---- 特征点 ----
+
+  buildMarkers(markers, showCoords) {
+    this.clear(this.markerGroup);
+    this.featLabels = [];
+    this.dirty = true;
+    // 位置几乎重合的特征点合并成一个标注
+    const groups = [];
+    const v = new THREE.Vector3();
+    for (const m of [...markers].sort((a, b) => a.priority - b.priority)) {
+      const w = this.toWorld(m.p, v).clone();
+      const g = groups.find((q) => q.w.distanceTo(w) < 0.22);
+      if (g) { if (!g.names.includes(m.name)) g.names.push(m.name); } else groups.push({ w, names: [m.name], color: m.color, coord: m.coord });
+    }
+    const geo = new THREE.SphereGeometry(0.11, 20, 14);
+    for (const g of groups) {
+      const dot = new THREE.Mesh(geo.clone(), new THREE.MeshBasicMaterial({ color: g.color }));
+      dot.position.copy(g.w);
+      this.markerGroup.add(dot);
+      const el = document.createElement('div');
+      el.className = 'feat';
+      const inner = document.createElement('span');
+      inner.style.borderColor = g.color;
+      const short = g.names.join(' · ');
+      const full = short + (showCoords ? `  ${g.coord}` : '');
+      inner.textContent = full;
+      el.appendChild(inner);
+      this.featLabels.push({ span: inner, full, short });
+      const o = new CSS2DObject(el);
+      o.center.set(0.5, 1);
+      o.position.copy(g.w);
+      this.markerGroup.add(o);
+    }
+    geo.dispose();
+  }
+
+  // 标注互相遮挡时：先去掉坐标只留名称，还挡就隐藏（圆点保留，左侧列表里仍能查到）。
+  // featLabels 已按重要程度排序，重要的先占位置。
+  declutter() {
+    const kept = [];
+    const hits = (r) => r.width > 0 && kept.some((k) => r.left < k.right + 3 && r.right > k.left - 3 && r.top < k.bottom + 2 && r.bottom > k.top - 2);
+    for (const L of this.featLabels) {
+      L.span.style.visibility = 'visible';
+      if (L.span.textContent !== L.full) L.span.textContent = L.full;
+      let r = L.span.getBoundingClientRect();
+      if (hits(r) && L.short !== L.full) {
+        L.span.textContent = L.short;
+        r = L.span.getBoundingClientRect();
+      }
+      if (hits(r)) { L.span.style.visibility = 'hidden'; continue; }
+      if (r.width > 0) kept.push(r);
+    }
+  }
+
+  // ---- 整体更新 ----
+
+  show(model, { resetCamera }) {
+    const dimsChanged = !this.model || this.model.dims !== model.dims;
+    this.model = model;
+    this.setFrame(model);
+    this.buildAxes(model);
+    this.clear(this.plotGroup);
+    this.pickPts = null;
+    this.surfaceMesh = null;
+    this.implicitMesh = null;
+    if (model.mesh) this.buildMesh(model.mesh);
+    if (model.curve) this.buildCurve(model.curve);
+    if (model.surface) this.buildSurface(model.surface);
+    this.buildMarkers(model.markers, model.showCoords);
+    this.setHover(null);
+    if (resetCamera || dimsChanged) this.resetCamera();
+  }
+
+  resetCamera() {
+    const { s, min, max, dims } = this.tf;
+    const half = [0, 1, 2].map((k) => ((max[k] - min[k]) * s[k]) / 2);
+    const tan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const aspect = this.camera.aspect;
+    this.controls.target.set(0, 0, 0);
+    if (dims === 2) {
+      const d = Math.max((half[1] + 0.9) / tan, (half[0] + 1.9) / (tan * aspect));
+      this.camera.position.set(0, 0, d);
+    } else {
+      const r = Math.hypot(half[0], half[1], half[2]) + 1;
+      const d = (r / Math.sin(Math.atan(tan * Math.min(1, aspect)))) * 0.98;
+      this.camera.position.set(0.9, 0.62, 1.25).normalize().multiplyScalar(d);
+    }
+    this.camera.up.set(0, 1, 0);
+    this.controls.update();
+  }
+
+  // ---- 悬停 ----
+
+  // h: { p, tangent?, polylines?: [{pts, color, dashed}], arrows?: [{dir, color, name}] }，全部是数学坐标
+  setHover(h) {
+    this.clear(this.hoverGroup);
+    if (!h) return;
+    const w = this.toWorld(h.p);
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 14), new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
+    dot.position.copy(w);
+    this.hoverGroup.add(dot);
+    if (h.tangent) {
+      const d = this.dirToWorld(h.tangent).multiplyScalar(2.4);
+      const a = w.clone().sub(d);
+      const b = w.clone().add(d);
+      this.hoverGroup.add(this.fatLines([a.x, a.y, a.z, b.x, b.y, b.z], { color: 0xf59e0b, width: 2.4 }));
+    }
+    for (const pl of h.polylines || []) {
+      this.hoverGroup.add(this.fatLines(this.polylineWorld(pl.pts), { color: pl.color, width: 2, dashed: !!pl.dashed, opacity: 0.9 }));
+    }
+    for (const ar of h.arrows || []) {
+      const dir = this.dirToWorld(ar.dir);
+      const len = 1.7;
+      const shaft = w.clone().add(dir.clone().multiplyScalar(len - 0.3));
+      this.hoverGroup.add(this.fatLines([w.x, w.y, w.z, shaft.x, shaft.y, shaft.z], { color: ar.color, width: 3 }));
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.34, 16), new THREE.MeshBasicMaterial({ color: ar.color }));
+      cone.position.copy(w).add(dir.clone().multiplyScalar(len - 0.17));
+      cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      this.hoverGroup.add(cone);
+      if (ar.name) {
+        const el = document.createElement('div');
+        el.className = 'arrow-name';
+        el.style.color = `#${new THREE.Color(ar.color).getHexString()}`;
+        el.textContent = ar.name;
+        const o = new CSS2DObject(el);
+        o.position.copy(w).add(dir.clone().multiplyScalar(len + 0.22));
+        this.hoverGroup.add(o);
+      }
+    }
+  }
+
+  pick(click) {
+    if (!this.model || !this.pointer) return;
+    if (!click && this.pointer.buttons) return; // 拖动旋转时不拾取
+    const { x, y } = this.pointer;
+    const w = this.el.clientWidth;
+    const h = this.el.clientHeight;
+    if (this.pickPts) {
+      const v = new THREE.Vector3();
+      let best = -1;
+      let bestD = 18 * 18;
+      const n = this.pickPts.length / 3;
+      this.camera.updateMatrixWorld();
+      for (let i = 0; i < n; i++) {
+        if (Number.isNaN(this.pickPts[3 * i])) continue;
+        v.set(this.pickPts[3 * i], this.pickPts[3 * i + 1], this.pickPts[3 * i + 2]).project(this.camera);
+        if (v.z > 1) continue;
+        const dx = (v.x * 0.5 + 0.5) * w - x;
+        const dy = (-v.y * 0.5 + 0.5) * h - y;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      this.onPick(best >= 0 ? { kind: 'curve', index: best } : null, click);
+      return;
+    }
+    if (this.implicitMesh) {
+      this.raycaster.setFromCamera(new THREE.Vector2((x / w) * 2 - 1, -(y / h) * 2 + 1), this.camera);
+      const hit = this.raycaster.intersectObject(this.implicitMesh)[0];
+      this.onPick(hit ? { kind: 'mesh', p: this.fromWorld(hit.point) } : null, click);
+      return;
+    }
+    if (this.surfaceMesh) {
+      this.raycaster.setFromCamera(new THREE.Vector2((x / w) * 2 - 1, -(y / h) * 2 + 1), this.camera);
+      const hits = this.raycaster.intersectObject(this.surfaceMesh);
+      const hit = hits.find((q) => !this.clipRange || (q.point.y >= this.clipRange[0] && q.point.y <= this.clipRange[1]));
+      this.onPick(hit && hit.uv ? { kind: 'surface', u: hit.uv.x, v: hit.uv.y } : null, click);
+    }
+  }
+}
