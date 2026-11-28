@@ -42,6 +42,7 @@
             <select id="color"></select>
           </label>
           <label class="check"><input type="checkbox" id="uniform" />各坐标轴用相同比例</label>
+          <label class="check"><input type="checkbox" id="animate" />绘制时播放动画</label>
         </section>
 
         <section id="geometry-section" hidden>
@@ -58,6 +59,7 @@
       <main id="stage">
         <div id="view"></div>
         <div id="toolbar">
+          <button type="button" id="replay">重播动画</button>
           <button type="button" id="reset">重置视角</button>
           <button type="button" id="fullscreen">全屏</button>
         </div>

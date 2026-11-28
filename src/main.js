@@ -356,6 +356,8 @@ const state = {
   toggles: { extrema: true, inflection: true, zero: true, curvature: true, conic: true, asymptote: true },
   showCoords: true,
   color: { curve: 'plain', surface: 'height' },
+  // 绘制动画：系统设置了“减少动态效果”时默认关闭
+  animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   uniform: {}, // 每种类型各自记住
 };
 
@@ -797,7 +799,7 @@ function buildImplicit3(fns, ranges, P) {
 
 // ---------- 更新流程 ----------
 
-function update({ resetCamera = false } = {}) {
+function update({ resetCamera = false, animate = false } = {}) {
   const mode = MODES[state.mode];
   let failed = false;
 
@@ -852,7 +854,7 @@ function update({ resetCamera = false } = {}) {
   built.model.showCoords = state.showCoords;
   current = built;
   pinned = false;
-  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== state.mode });
+  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== state.mode, animate: animate && state.animate });
   lastGood = state.mode;
   renderLegend(built.legend);
   renderFeatureList(built);
@@ -861,7 +863,7 @@ function update({ resetCamera = false } = {}) {
 }
 
 let timer = null;
-const scheduleUpdate = () => { clearTimeout(timer); timer = setTimeout(() => update(), 160); };
+const scheduleUpdate = () => { clearTimeout(timer); timer = setTimeout(() => update({ animate: true }), 160); };
 
 // ---------- 悬停 ----------
 
@@ -1010,7 +1012,7 @@ function loadPreset(index) {
   state.params = { ...(p.params || {}) };
   paramNames = '\u0000';
   renderFields();
-  update({ resetCamera: true });
+  update({ resetCamera: true, animate: true });
 }
 
 function setMode(mode) {
@@ -1054,6 +1056,9 @@ function init() {
     state.color[isSurface ? 'surface' : 'curve'] = e.target.value;
     update();
   });
+  $('#animate').checked = state.animate;
+  $('#animate').addEventListener('change', (e) => { state.animate = e.target.checked; if (state.animate) viewer.play(); });
+  $('#replay').addEventListener('click', () => viewer.play());
   $('#uniform').addEventListener('change', (e) => { state.uniform[state.mode] = e.target.checked; update({ resetCamera: true }); });
   $('#reset').addEventListener('click', () => viewer.resetCamera());
   $('#fullscreen').addEventListener('click', () => {

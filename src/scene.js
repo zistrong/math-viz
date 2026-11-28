@@ -113,6 +113,7 @@ export class Viewer {
     const loop = () => {
       requestAnimationFrame(loop);
       this.controls.update();
+      if (this.anim) this.stepAnim(performance.now());
       this.light.position.copy(this.camera.position);
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
@@ -352,7 +353,21 @@ export class Viewer {
       pos.push(a.x, a.y, a.z, b.x, b.y, b.z);
       if (col) col.push(colors[3 * i], colors[3 * i + 1], colors[3 * i + 2], colors[3 * i + 3], colors[3 * i + 4], colors[3 * i + 5]);
     }
-    if (pos.length) this.plotGroup.add(this.fatLines(pos, { color: 0x1d5fd1, width: 3.6, colors: col }));
+    if (pos.length) {
+      const line = this.fatLines(pos, { color: 0x1d5fd1, width: 3.6, colors: col });
+      this.plotGroup.add(line);
+      // 绘制动画：按线段顺序逐段画出，笔尖处跟一个小圆点
+      const pen = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), new THREE.MeshBasicMaterial({ color: 0x1d5fd1 }));
+      pen.visible = false;
+      this.plotGroup.add(pen);
+      const total = pos.length / 6;
+      this.reveals.push((e) => {
+        const k = Math.round(total * e);
+        line.geometry.instanceCount = e >= 1 ? Infinity : k;
+        pen.visible = e < 1 && k > 0;
+        if (pen.visible) pen.position.set(pos[6 * k - 3], pos[6 * k - 2], pos[6 * k - 1]);
+      });
+    }
 
     // 悬停拾取用的场景坐标
     this.pickPts = new Float32Array(n * 3);
@@ -387,6 +402,7 @@ export class Viewer {
       }
     }
     const index = [];
+    const meshRow = [0]; // 第 j 行网格开始前的索引数，绘制动画按行扫出曲面
     for (let j = 0; j < nv; j++) {
       for (let i = 0; i < nu; i++) {
         const a = j * (nu + 1) + i;
@@ -396,6 +412,7 @@ export class Viewer {
         if (ok[a] && ok[b] && ok[d]) index.push(a, b, d);
         if (ok[a] && ok[d] && ok[c]) index.push(a, d, c);
       }
+      meshRow.push(index.length);
     }
     const planes = [];
     if (clip) {
@@ -422,11 +439,26 @@ export class Viewer {
     const stepU = Math.max(1, Math.round(nu / 18));
     const stepV = Math.max(1, Math.round(nv / 18));
     const seg = (a, b) => { if (ok[a] && ok[b]) lines.push(pos[3 * a], pos[3 * a + 1], pos[3 * a + 2], pos[3 * b], pos[3 * b + 1], pos[3 * b + 2]); };
-    for (let j = 0; j <= nv; j += stepV) for (let i = 0; i < nu; i++) seg(j * (nu + 1) + i, j * (nu + 1) + i + 1);
-    for (let i = 0; i <= nu; i += stepU) for (let j = 0; j < nv; j++) seg(j * (nu + 1) + i, (j + 1) * (nu + 1) + i);
+    // 按行的顺序排列线段，这样网格线能跟着曲面一起扫出来
+    const lineRow = [];
+    for (let j = 0; j <= nv; j++) {
+      if (j % stepV === 0) for (let i = 0; i < nu; i++) seg(j * (nu + 1) + i, j * (nu + 1) + i + 1);
+      lineRow.push(lines.length / 3);
+      if (j < nv) for (let i = 0; i <= nu; i += stepU) seg(j * (nu + 1) + i, (j + 1) * (nu + 1) + i);
+    }
     const lg = new THREE.BufferGeometry();
     lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lines), 3));
     this.plotGroup.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x1b2430, transparent: true, opacity: 0.28, clippingPlanes: planes })));
+
+    const at = (rows, r, unit) => {
+      const j = Math.min(nv - 1, Math.floor(r));
+      return Math.floor((rows[j] + (rows[j + 1] - rows[j]) * (r - j)) / unit) * unit;
+    };
+    this.reveals.push((e) => {
+      if (e >= 1) { g.setDrawRange(0, Infinity); lg.setDrawRange(0, Infinity); return; }
+      g.setDrawRange(0, at(meshRow, e * nv, 3));
+      lg.setDrawRange(0, at(lineRow, e * nv, 2));
+    });
   }
 
   // 隐式曲面：三角网格 + 梯度方向的法向量（数学坐标）
@@ -465,6 +497,17 @@ export class Viewer {
     const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
     this.plotGroup.add(m);
     this.implicitMesh = m;
+    // 绘制动画：一个水平裁剪面从坐标框底部升到顶部
+    const half = ((this.tf.max[2] - this.tf.min[2]) * s[2]) / 2 + 0.01;
+    const plane = new THREE.Plane(new THREE.Vector3(0, -1, 0), half);
+    this.reveals.push((e) => {
+      const clipped = e < 1;
+      if (clipped !== !!m.material.clippingPlanes) {
+        m.material.clippingPlanes = clipped ? [plane] : null;
+        m.material.needsUpdate = true;
+      }
+      plane.constant = -half + 2 * half * e;
+    });
   }
 
   // 辅助直线（准线、渐近线）：过点 p、方向 d 的无限长直线，裁到坐标框内画成虚线
@@ -550,7 +593,7 @@ export class Viewer {
 
   // ---- 整体更新 ----
 
-  show(model, { resetCamera }) {
+  show(model, { resetCamera, animate = false }) {
     const dimsChanged = !this.model || this.model.dims !== model.dims;
     this.model = model;
     this.setFrame(model);
@@ -559,6 +602,7 @@ export class Viewer {
     this.pickPts = null;
     this.surfaceMesh = null;
     this.implicitMesh = null;
+    this.reveals = [];
     if (model.mesh) this.buildMesh(model.mesh);
     if (model.curve) this.buildCurve(model.curve);
     if (model.guides) this.buildGuides(model.guides);
@@ -566,6 +610,33 @@ export class Viewer {
     this.buildMarkers(model.markers, model.showCoords);
     this.setHover(null);
     if (resetCamera || dimsChanged) this.resetCamera();
+    if (animate) this.play();
+    else this.finishAnim();
+  }
+
+  // ---- 绘制动画 ----
+
+  // 从头播放一遍：曲线逐段画出，曲面逐行扫出；特征点等画完再显示
+  play() {
+    if (!this.model || !this.reveals.length) { this.finishAnim(); return; }
+    this.setHover(null);
+    this.markerGroup.visible = false;
+    this.anim = { t0: performance.now(), dur: this.model.curve ? 1400 : 1200 };
+    for (const r of this.reveals) r(0);
+  }
+
+  stepAnim(now) {
+    const t = (now - this.anim.t0) / this.anim.dur;
+    if (t >= 1) { this.finishAnim(); return; }
+    const e = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    for (const r of this.reveals) r(e);
+  }
+
+  finishAnim() {
+    this.anim = null;
+    for (const r of this.reveals || []) r(1);
+    this.markerGroup.visible = true;
+    this.dirty = true;
   }
 
   resetCamera() {
@@ -642,7 +713,7 @@ export class Viewer {
   }
 
   pick(click) {
-    if (!this.model || !this.pointer) return;
+    if (!this.model || !this.pointer || this.anim) return; // 还没画完时不拾取
     if (!click && this.pointer.buttons) return; // 拖动旋转时不拾取
     const { x, y } = this.pointer;
     const w = this.el.clientWidth;
