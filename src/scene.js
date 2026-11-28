@@ -45,6 +45,8 @@ export function fmtTick(v) {
 const GRID = 0xe2e6eb;
 const FRAME = 0xb6bdc7;
 const AXIS = 0x39424e;
+const CURVE_W = 3.6; // 曲线线宽（像素）
+const DOT_R = CURVE_W; // 圆点直径是曲线线宽的 2 倍；带 screen 标记的物体，几何尺寸以像素为单位
 
 export class Viewer {
   constructor(el, { onPick }) {
@@ -72,6 +74,7 @@ export class Viewer {
     this.featLabels = [];
     this.dirty = false;
     this.frame = 0;
+    this._v = new THREE.Vector3();
 
     this.scene.add(new THREE.AmbientLight(0xffffff, 1.5));
     this.light = new THREE.DirectionalLight(0xffffff, 1.6);
@@ -114,6 +117,7 @@ export class Viewer {
       requestAnimationFrame(loop);
       this.controls.update();
       if (this.anim) this.stepAnim(performance.now());
+      this.fitScreen();
       this.light.position.copy(this.camera.position);
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
@@ -131,6 +135,16 @@ export class Viewer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.dirty = true;
+  }
+
+  // 圆点、箭头这类标记的几何尺寸以像素为单位：按到相机的距离换算成场景长度，放大缩小视图时屏幕上大小不变
+  fitScreen() {
+    const cam = this.camera.position;
+    const perPx = (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) / (this.el.clientHeight || 1);
+    const fit = (o) => { if (o.userData.screen) o.scale.setScalar(o.getWorldPosition(this._v).distanceTo(cam) * perPx); };
+    this.markerGroup.children.forEach(fit);
+    this.hoverGroup.children.forEach(fit);
+    this.plotGroup.children.forEach(fit);
   }
 
   clear(group) {
@@ -354,10 +368,11 @@ export class Viewer {
       if (col) col.push(colors[3 * i], colors[3 * i + 1], colors[3 * i + 2], colors[3 * i + 3], colors[3 * i + 4], colors[3 * i + 5]);
     }
     if (pos.length) {
-      const line = this.fatLines(pos, { color: 0x1d5fd1, width: 3.6, colors: col });
+      const line = this.fatLines(pos, { color: 0x1d5fd1, width: CURVE_W, colors: col });
       this.plotGroup.add(line);
       // 绘制动画：按线段顺序逐段画出，笔尖处跟一个小圆点
-      const pen = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), new THREE.MeshBasicMaterial({ color: 0x1d5fd1 }));
+      const pen = new THREE.Mesh(new THREE.SphereGeometry(DOT_R, 16, 12), new THREE.MeshBasicMaterial({ color: 0x1d5fd1 }));
+      pen.userData.screen = true;
       pen.visible = false;
       this.plotGroup.add(pen);
       const total = pos.length / 6;
@@ -551,10 +566,11 @@ export class Viewer {
       const g = groups.find((q) => q.w.distanceTo(w) < 0.22);
       if (g) { if (!g.names.includes(m.name)) g.names.push(m.name); } else groups.push({ w, names: [m.name], color: m.color, coord: m.coord });
     }
-    const geo = new THREE.SphereGeometry(0.11, 20, 14);
+    const geo = new THREE.SphereGeometry(DOT_R, 20, 14);
     for (const g of groups) {
       const dot = new THREE.Mesh(geo.clone(), new THREE.MeshBasicMaterial({ color: g.color }));
       dot.position.copy(g.w);
+      dot.userData.screen = true;
       this.markerGroup.add(dot);
       const el = document.createElement('div');
       el.className = 'feat';
@@ -664,52 +680,53 @@ export class Viewer {
     this.clear(this.hoverGroup);
     if (!h) return;
     const w = this.toWorld(h.p);
-    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 14), new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
-    dot.position.copy(w);
-    this.hoverGroup.add(dot);
+    // 圆点、切线、切平面、箭头都放在以该点为原点的一个组里，整组按屏幕大小缩放
+    const grp = new THREE.Group();
+    grp.position.copy(w);
+    grp.userData.screen = true;
+    this.hoverGroup.add(grp);
+    grp.add(new THREE.Mesh(new THREE.SphereGeometry(DOT_R * 1.15, 20, 14), new THREE.MeshBasicMaterial({ color: 0xf59e0b })));
     if (h.tangent) {
-      const d = this.dirToWorld(h.tangent).multiplyScalar(2.4);
-      const a = w.clone().sub(d);
-      const b = w.clone().add(d);
-      this.hoverGroup.add(this.fatLines([a.x, a.y, a.z, b.x, b.y, b.z], { color: 0xf59e0b, width: 2.4 }));
+      const d = this.dirToWorld(h.tangent).multiplyScalar(130);
+      grp.add(this.fatLines([-d.x, -d.y, -d.z, d.x, d.y, d.z], { color: 0xf59e0b, width: 2 }));
     }
     if (h.plane) {
       // 切平面：法向量按缩放的倒数变换后，在场景里画一小块半透明的方片
       const { s } = this.tf;
       const n = new THREE.Vector3(h.plane.n[0] / s[0], h.plane.n[2] / s[2], -h.plane.n[1] / s[1]).normalize();
-      const quad = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2), new THREE.MeshBasicMaterial({
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshBasicMaterial({
         color: 0xf59e0b, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false,
       }));
-      quad.position.copy(w);
       quad.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
-      this.hoverGroup.add(quad);
+      grp.add(quad);
       const edge = new THREE.LineSegments(new THREE.EdgesGeometry(quad.geometry), new THREE.LineBasicMaterial({ color: 0xd97706 }));
-      edge.position.copy(quad.position);
       edge.quaternion.copy(quad.quaternion);
-      this.hoverGroup.add(edge);
+      grp.add(edge);
     }
     for (const pl of h.polylines || []) {
       this.hoverGroup.add(this.fatLines(this.polylineWorld(pl.pts), { color: pl.color, width: 2, dashed: !!pl.dashed, opacity: 0.9 }));
     }
     for (const ar of h.arrows || []) {
       const dir = this.dirToWorld(ar.dir);
-      const len = 1.7;
-      const shaft = w.clone().add(dir.clone().multiplyScalar(len - 0.3));
-      this.hoverGroup.add(this.fatLines([w.x, w.y, w.z, shaft.x, shaft.y, shaft.z], { color: ar.color, width: 3 }));
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.34, 16), new THREE.MeshBasicMaterial({ color: ar.color }));
-      cone.position.copy(w).add(dir.clone().multiplyScalar(len - 0.17));
+      const len = 64;
+      const coneLen = 13;
+      const shaft = dir.clone().multiplyScalar(len - coneLen);
+      grp.add(this.fatLines([0, 0, 0, shaft.x, shaft.y, shaft.z], { color: ar.color, width: 2 }));
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(4.5, coneLen, 16), new THREE.MeshBasicMaterial({ color: ar.color }));
+      cone.position.copy(dir).multiplyScalar(len - coneLen / 2);
       cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-      this.hoverGroup.add(cone);
+      grp.add(cone);
       if (ar.name) {
         const el = document.createElement('div');
         el.className = 'arrow-name';
         el.style.color = `#${new THREE.Color(ar.color).getHexString()}`;
         el.textContent = ar.name;
         const o = new CSS2DObject(el);
-        o.position.copy(w).add(dir.clone().multiplyScalar(len + 0.22));
-        this.hoverGroup.add(o);
+        o.position.copy(dir).multiplyScalar(len + 12);
+        grp.add(o);
       }
     }
+    this.fitScreen();
   }
 
   pick(click) {
