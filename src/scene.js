@@ -328,8 +328,11 @@ export class Viewer {
 
   // ---- 曲线 ----
 
-  buildCurve(curve) {
-    const { pts, broken, colors } = curve;
+  // layer：{ color, tag }，“连续输入方程”里的一条；只画出来（带绘制动画），不参与拾取
+  buildCurve(curve, layer = null) {
+    const { pts, broken } = curve;
+    const colors = layer ? null : curve.colors;
+    const color = layer ? layer.color : 0x1d5fd1;
     const n = pts.length / 3;
     const { min, max, dims } = this.tf;
     const pos = [];
@@ -368,15 +371,19 @@ export class Viewer {
       if (col) col.push(colors[3 * i], colors[3 * i + 1], colors[3 * i + 2], colors[3 * i + 3], colors[3 * i + 4], colors[3 * i + 5]);
     }
     if (pos.length) {
-      const line = this.fatLines(pos, { color: 0x1d5fd1, width: CURVE_W, colors: col });
+      const line = this.fatLines(pos, { color, width: CURVE_W, colors: col });
       this.plotGroup.add(line);
       // 绘制动画：按线段顺序逐段画出，笔尖处跟一个小圆点
-      const pen = new THREE.Mesh(new THREE.SphereGeometry(DOT_R, 16, 12), new THREE.MeshBasicMaterial({ color: 0x1d5fd1 }));
+      const pen = new THREE.Mesh(new THREE.SphereGeometry(DOT_R, 16, 12), new THREE.MeshBasicMaterial({ color }));
       pen.userData.screen = true;
       pen.visible = false;
       this.plotGroup.add(pen);
       const total = pos.length / 6;
-      this.reveals.push((e) => {
+      // 方程标注放在可见部分的某一段上（各条曲线取不同的位置，免得叠在一起），画完才显示
+      const at = 6 * Math.min(total - 1, Math.floor(total * (layer?.labelAt ?? 0.5)));
+      const lab = this.addLabel(layer, pos[at], pos[at + 1], pos[at + 2]);
+      this.addReveal(layer, (e) => {
+        if (lab) lab.visible = e >= 1;
         const k = Math.round(total * e);
         line.geometry.instanceCount = e >= 1 ? Infinity : k;
         pen.visible = e < 1 && k > 0;
@@ -384,6 +391,7 @@ export class Viewer {
       });
     }
 
+    if (layer) return;
     // 悬停拾取用的场景坐标
     this.pickPts = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) {
@@ -396,7 +404,7 @@ export class Viewer {
 
   // ---- 曲面 ----
 
-  buildSurface(surface) {
+  buildSurface(surface, layer = null) {
     const { nu, nv, pts, colors, clip } = surface;
     const count = (nu + 1) * (nv + 1);
     const pos = new Float32Array(count * 3);
@@ -438,16 +446,18 @@ export class Viewer {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    if (!layer) g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     g.setIndex(index);
     g.computeVertexNormals();
     const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
-      vertexColors: true, side: THREE.DoubleSide, clippingPlanes: planes,
+      vertexColors: !layer, color: layer ? layer.color : 0xffffff, side: THREE.DoubleSide, clippingPlanes: planes,
       polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
     this.plotGroup.add(mesh);
-    this.surfaceMesh = mesh;
-    this.clipRange = clip ? [planes[1].constant * -1, planes[0].constant] : null;
+    if (!layer) {
+      this.surfaceMesh = mesh;
+      this.clipRange = clip ? [planes[1].constant * -1, planes[0].constant] : null;
+    }
 
     // 参数网格线
     const lines = [];
@@ -469,7 +479,23 @@ export class Viewer {
       const j = Math.min(nv - 1, Math.floor(r));
       return Math.floor((rows[j] + (rows[j + 1] - rows[j]) * (r - j)) / unit) * unit;
     };
-    this.reveals.push((e) => {
+    // 方程标注：取离指定网格位置最近的一个有效顶点（被上下裁掉的不算）
+    let lab = null;
+    if (layer && layer.label) {
+      const f = layer.labelAt ?? 0.5;
+      const ti = f * nu;
+      const tj = (1 - f) * nv;
+      let best = -1;
+      let bestD = Infinity;
+      for (let q = 0; q < count; q++) {
+        if (!ok[q] || (clip && (pos[3 * q + 1] > planes[0].constant || pos[3 * q + 1] < -planes[1].constant))) continue;
+        const d = (q % (nu + 1) - ti) ** 2 + (Math.floor(q / (nu + 1)) - tj) ** 2;
+        if (d < bestD) { bestD = d; best = q; }
+      }
+      if (best >= 0) lab = this.addLabel(layer, pos[3 * best], pos[3 * best + 1], pos[3 * best + 2]);
+    }
+    this.addReveal(layer, (e) => {
+      if (lab) lab.visible = e >= 1;
       if (e >= 1) { g.setDrawRange(0, Infinity); lg.setDrawRange(0, Infinity); return; }
       g.setDrawRange(0, at(meshRow, e * nv, 3));
       lg.setDrawRange(0, at(lineRow, e * nv, 2));
@@ -477,7 +503,7 @@ export class Viewer {
   }
 
   // 隐式曲面：三角网格 + 梯度方向的法向量（数学坐标）
-  buildMesh(mesh) {
+  buildMesh(mesh, layer = null) {
     const { positions, normals, index, colors } = mesh;
     const n = positions.length / 3;
     const { s } = this.tf;
@@ -507,15 +533,30 @@ export class Viewer {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    if (!layer) g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
-    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: !layer, color: layer ? layer.color : 0xffffff, side: THREE.DoubleSide }));
     this.plotGroup.add(m);
-    this.implicitMesh = m;
+    if (!layer) this.implicitMesh = m;
     // 绘制动画：一个水平裁剪面从坐标框底部升到顶部
     const half = ((this.tf.max[2] - this.tf.min[2]) * s[2]) / 2 + 0.01;
     const plane = new THREE.Plane(new THREE.Vector3(0, -1, 0), half);
-    this.reveals.push((e) => {
+    // 方程标注：各个曲面朝不同的水平方向找最靠外的顶点，标注就分散在图的四周
+    let lab = null;
+    if (n && layer && layer.label) {
+      const th = 2 * Math.PI * (layer.labelAt ?? 0.5);
+      const dx = Math.cos(th);
+      const dz = Math.sin(th);
+      let li = 0;
+      let top = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const q = pos[3 * i] * dx + pos[3 * i + 2] * dz + 0.35 * pos[3 * i + 1];
+        if (q > top) { top = q; li = i; }
+      }
+      lab = this.addLabel(layer, pos[3 * li], pos[3 * li + 1], pos[3 * li + 2]);
+    }
+    this.addReveal(layer, (e) => {
+      if (lab) lab.visible = e >= 1;
       const clipped = e < 1;
       if (clipped !== !!m.material.clippingPlanes) {
         m.material.clippingPlanes = clipped ? [plane] : null;
@@ -609,7 +650,8 @@ export class Viewer {
 
   // ---- 整体更新 ----
 
-  show(model, { resetCamera, animate = false }) {
+  // only：只给这些 tag 的图形播放绘制动画（其余直接显示），不传就是全部
+  show(model, { resetCamera, animate = false, only = null }) {
     const dimsChanged = !this.model || this.model.dims !== model.dims;
     this.model = model;
     this.setFrame(model);
@@ -619,6 +661,11 @@ export class Viewer {
     this.surfaceMesh = null;
     this.implicitMesh = null;
     this.reveals = [];
+    for (const L of model.layers || []) {
+      if (L.mesh) this.buildMesh(L.mesh, L);
+      if (L.curve) this.buildCurve(L.curve, L);
+      if (L.surface) this.buildSurface(L.surface, L);
+    }
     if (model.mesh) this.buildMesh(model.mesh);
     if (model.curve) this.buildCurve(model.curve);
     if (model.guides) this.buildGuides(model.guides);
@@ -626,26 +673,43 @@ export class Viewer {
     this.buildMarkers(model.markers, model.showCoords);
     this.setHover(null);
     if (resetCamera || dimsChanged) this.resetCamera();
-    if (animate) this.play();
+    if (animate) this.play(only);
     else this.finishAnim();
+  }
+
+  // 在图形上的一点标注方程：layer.label 是要显示的元素，挂在该点的右上方
+  addLabel(layer, x, y, z) {
+    if (!layer || !layer.label) return null;
+    const o = new CSS2DObject(layer.label);
+    o.position.set(x, y, z);
+    o.center.set(0, 1);
+    this.plotGroup.add(o);
+    return o;
+  }
+
+  addReveal(layer, fn) {
+    fn.tag = layer ? layer.tag : undefined;
+    this.reveals.push(fn);
   }
 
   // ---- 绘制动画 ----
 
   // 从头播放一遍：曲线逐段画出，曲面逐行扫出；特征点等画完再显示
-  play() {
-    if (!this.model || !this.reveals.length) { this.finishAnim(); return; }
+  play(only = null) {
+    const set = (this.reveals || []).filter((r) => !only || only.includes(r.tag));
+    this.finishAnim();
+    if (!this.model || !set.length) return;
     this.setHover(null);
     this.markerGroup.visible = false;
-    this.anim = { t0: performance.now(), dur: this.model.curve ? 1400 : 1200 };
-    for (const r of this.reveals) r(0);
+    this.anim = { t0: performance.now(), dur: this.model.curve || this.model.dims === 2 ? 1400 : 1200, set };
+    for (const r of set) r(0);
   }
 
   stepAnim(now) {
     const t = (now - this.anim.t0) / this.anim.dur;
     if (t >= 1) { this.finishAnim(); return; }
     const e = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
-    for (const r of this.reveals) r(e);
+    for (const r of this.anim.set) r(e);
   }
 
   finishAnim() {

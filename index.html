@@ -15,14 +15,29 @@
           <div id="modes"></div>
         </section>
 
-        <section>
+        <section class="multi-only">
+          <h2>输入方程</h2>
+          <div class="multi-input"><div id="multi-field"></div><button type="button" id="multi-submit">提交</button></div>
+          <div class="err" id="multi-err"></div>
+          <p class="muted small">直接写完整的方程，点「提交」或按回车就画到图上，可以一个接一个地加。例如 y=x^2、x^2+y^2=4、x=y^2；方程里出现 z（如 z=x^2-y^2）时，整张图变成三维。空间直线写成连等式，如 x-5=y-6=z+9。多出来的字母（如 a、b）会变成可拖动的参数。</p>
+          <div id="multi-ranges"></div>
+          <p class="muted small" id="multi-range-note"></p>
+          <label class="check"><input type="checkbox" id="multi-labels" checked />在图上标注方程</label>
+        </section>
+
+        <section class="multi-only">
+          <h2 class="with-action">已提交的方程<button type="button" id="multi-clear">清空</button></h2>
+          <div id="multi-list"></div>
+        </section>
+
+        <section class="single-only">
           <label class="row">
             <span class="row-label">示例</span>
             <select id="preset"></select>
           </label>
         </section>
 
-        <section>
+        <section class="single-only">
           <h2>公式</h2>
           <div id="fields"></div>
           <div id="ranges"></div>
@@ -36,8 +51,8 @@
 
         <section>
           <h2>显示</h2>
-          <div id="toggles"></div>
-          <label class="row">
+          <div id="toggles" class="single-only"></div>
+          <label class="row single-only">
             <span class="row-label">着色</span>
             <select id="color"></select>
           </label>
@@ -45,12 +60,12 @@
           <label class="check"><input type="checkbox" id="animate" />绘制时播放动画</label>
         </section>
 
-        <section id="geometry-section" hidden>
+        <section id="geometry-section" class="single-only" hidden>
           <h2>解析几何</h2>
           <div id="geometry"></div>
         </section>
 
-        <section>
+        <section class="single-only">
           <h2>特征点</h2>
           <div id="features"></div>
         </section>

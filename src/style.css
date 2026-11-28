@@ -64,6 +64,36 @@ input.tex {
   width: 6.2em; font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; text-align: center;
 }
 
+#modes button.wide { grid-column: 1 / -1; }
+#app.multi .single-only, #app.multi #readout, #app:not(.multi) .multi-only { display: none !important; }
+.multi-input { display: flex; gap: 8px; align-items: stretch; }
+#multi-field { flex: 1; min-width: 0; display: flex; }
+#multi-submit {
+  flex: none; font: inherit; font-weight: 600; padding: 0 16px; border: 1px solid var(--accent); border-radius: 8px;
+  background: var(--accent); color: #fff; cursor: pointer;
+}
+#multi-submit:hover { filter: brightness(1.08); }
+#multi-ranges { margin-top: 10px; }
+#multi-range-note:empty { display: none; }
+#panel h2.with-action { display: flex; align-items: center; justify-content: space-between; }
+#multi-clear, .multi-list button {
+  font: inherit; font-size: 13px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); cursor: pointer;
+}
+#multi-clear:hover, .multi-list button:hover { border-color: var(--accent); color: var(--accent); }
+.multi-list { list-style: none; margin: 0; padding: 0; }
+.multi-list li {
+  display: grid; grid-template-columns: 12px 1fr auto auto; align-items: center; gap: 6px;
+  padding: 6px 8px; margin-bottom: 6px; background: #fff; border: 1px solid var(--line); border-radius: 8px;
+}
+.multi-list i { width: 12px; height: 12px; border-radius: 50%; }
+.multi-eq { min-width: 0; overflow: hidden; }
+.multi-eq math-field { font-size: 17px; padding: 0 2px; border: 0; background: none; pointer-events: none; }
+.eq-label { padding: 0 0 5px 5px; }
+.eq-label math-field {
+  font-size: 15px; padding: 0 5px; border: 1.5px solid; border-radius: 6px; background: rgba(255, 255, 255, 0.9); pointer-events: none;
+}
+.multi-tag { font-size: 12px; color: var(--muted); }
+
 .param { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
 .param span { width: 2.6em; font-family: "Times New Roman", serif; font-style: italic; font-size: 18px; }
 .param input { flex: 1; accent-color: var(--accent); }

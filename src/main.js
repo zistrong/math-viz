@@ -6,6 +6,7 @@ import { analyzePlane, analyzeSpace, criticalPoints, planeFrame, spaceFrame, sur
 import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } from './implicit.js';
 import { detectConic, findAsymptotes } from './conic.js';
 import { Viewer, ramp } from './scene.js';
+import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './multi.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
 MathfieldElement.soundsDirectory = null;
@@ -359,7 +360,11 @@ const state = {
   // 绘制动画：系统设置了“减少动态效果”时默认关闭
   animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   uniform: {}, // 每种类型各自记住
+  // “连续输入方程”菜单：已提交的方程、共用的坐标范围、参数值
+  multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, showLabels: true },
 };
+
+const MULTI_COLORS = ['#1d5fd1', '#e8590c', '#2f9e44', '#c2255c', '#7048e8', '#0c8599', '#a0721a', '#5b6573'];
 
 let viewer;
 let current = null; // 当前图形的求值函数，供悬停用
@@ -800,6 +805,7 @@ function buildImplicit3(fns, ranges, P) {
 // ---------- 更新流程 ----------
 
 function update({ resetCamera = false, animate = false } = {}) {
+  if (state.mode === 'multi') return updateMulti({ resetCamera });
   const mode = MODES[state.mode];
   let failed = false;
 
@@ -864,6 +870,182 @@ function update({ resetCamera = false, animate = false } = {}) {
 
 let timer = null;
 const scheduleUpdate = () => { clearTimeout(timer); timer = setTimeout(() => update({ animate: true }), 160); };
+
+// ---------- 连续输入方程 ----------
+
+let multiField;
+let multiSeq = 0;
+let multiTimer = null;
+const multiRangeEls = [];
+
+// 把已提交的方程全部画在同一张图里。只要有一个方程是曲面，整张图就是三维的，
+// 这时只含 x、y 的方程画成柱面。only：只给这几个方程播放绘制动画。
+function updateMulti({ resetCamera = false, animate = false, only = null } = {}) {
+  const M = state.multi;
+  const dims = M.items.some((it) => it.needs3d) ? 3 : 2;
+  multiRangeEls[2].row.hidden = dims === 2;
+  let failed = false;
+  const ranges = M.ranges.slice(0, dims).map(([a, b], i) => {
+    const errEl = multiRangeEls[i].err;
+    try {
+      const lo = evalConstant(a);
+      const hi = evalConstant(b);
+      if (!(lo < hi)) throw new Error('左端点要小于右端点');
+      errEl.textContent = '';
+      return [lo, hi];
+    } catch (e) {
+      errEl.textContent = e.message;
+      failed = true;
+      return null;
+    }
+  });
+  if (failed) return false;
+
+  const names = [...new Set(M.items.flatMap((it) => it.params))].sort();
+  for (const n of names) if (!(n in state.params)) state.params[n] = 1;
+  renderParams(names);
+
+  // 直线不经过填写的范围时（如 x-5=y-6=z+9 离原点较远），把范围扩大到能看见它
+  let widened = false;
+  if (dims === 3) {
+    const mid = ranges.map((r) => (r[0] + r[1]) / 2);
+    const pad = ranges.map((r) => 0.25 * (r[1] - r[0]));
+    for (const it of M.items) {
+      const l = it.kind === 'line' && lineOf(it, state.params);
+      if (!l) continue;
+      // 线上离坐标框中心最近的点
+      const t = l.d.reduce((s, q, k) => s + q * (mid[k] - l.p[k]), 0) / l.d.reduce((s, q) => s + q * q, 0);
+      l.p.forEach((q, k) => {
+        const a = q + l.d[k] * t;
+        if (a - pad[k] < ranges[k][0]) { ranges[k][0] = a - pad[k]; widened = true; }
+        if (a + pad[k] > ranges[k][1]) { ranges[k][1] = a + pad[k]; widened = true; }
+      });
+    }
+  }
+  $('#multi-range-note').textContent = widened
+    ? `为了能看到直线，显示范围已自动扩大到 ${['x', 'y', 'z'].map((n, k) => `${n} ∈ [${fmt(ranges[k][0], 3)}, ${fmt(ranges[k][1], 3)}]`).join('，')}。`
+    : '';
+
+  const layers = M.items.map((it, i) => {
+    // 范围和用到的参数都没变时，不重新计算
+    const key = JSON.stringify([dims, ranges, it.params.map((n) => state.params[n])]);
+    if (!it.cache || it.cache.key !== key) {
+      it.cache = { key, geom: dims === 2 ? { curve: curveGeometry(it, state.params, ranges) } : surfaceGeometry(it, state.params, ranges) };
+    }
+    return { color: it.color, tag: it.id, label: M.showLabels ? labelOf(it) : null, labelAt: LABEL_AT[i % LABEL_AT.length], ...it.cache.geom };
+  });
+
+  current = null;
+  pinned = false;
+  viewer.show({
+    dims, axisNames: ['x', 'y', dims === 3 ? 'z' : ''],
+    bounds: { min: [0, 1, 2].map((k) => (k < dims ? ranges[k][0] : 0)), max: [0, 1, 2].map((k) => (k < dims ? ranges[k][1] : 0)) },
+    layers, markers: [],
+    uniform: state.uniform.multi ?? true, showCoords: state.showCoords,
+  }, { resetCamera: resetCamera || lastGood !== 'multi', animate: animate && state.animate, only });
+  lastGood = 'multi';
+  renderLegend(null);
+  return true;
+}
+
+// 各个方程的标注沿图形错开放
+const LABEL_AT = [0.72, 0.3, 0.55, 0.16, 0.86, 0.42, 0.64, 0.24];
+
+// 图上的方程标注（排好版的公式，边框用该方程的颜色）；每个方程只建一次，重画时复用
+function labelOf(it) {
+  if (!it.labelEl) {
+    const mf = new MathfieldElement();
+    mf.readOnly = true;
+    mf.value = it.display;
+    mf.style.borderColor = it.color;
+    it.labelEl = h('div', { class: 'eq-label' }, mf);
+  }
+  return it.labelEl;
+}
+
+function submitMulti() {
+  const M = state.multi;
+  const tex = multiField.value.trim();
+  let item;
+  try {
+    item = { id: ++multiSeq, tex, ...classifyEquation(tex) };
+    if (item.kind === 'line') {
+      const P = { ...M.params };
+      for (const n of item.params) if (!(n in P)) P[n] = 1;
+      if (!lineOf(item, P)) throw new Error('连等式只能表示直线：每一段都要是 x、y、z 的一次式，而且不能互相平行，例如 x-5=y-6=z+9');
+    }
+  } catch (e) {
+    $('#multi-err').textContent = e.message;
+    return;
+  }
+  $('#multi-err').textContent = '';
+  const used = new Set(M.items.map((it) => it.color));
+  item.color = MULTI_COLORS.find((c) => !used.has(c)) ?? MULTI_COLORS[M.items.length % MULTI_COLORS.length];
+  M.items.push(item);
+  multiField.value = '';
+  renderMultiList();
+  updateMulti({ animate: true, only: [item.id] });
+}
+
+function removeMulti(list) {
+  state.multi.items = state.multi.items.filter((it) => !list.includes(it));
+  renderMultiList();
+  updateMulti();
+}
+
+function renderMultiList() {
+  const M = state.multi;
+  const box = $('#multi-list');
+  box.replaceChildren();
+  $('#multi-clear').hidden = !M.items.length;
+  if (!M.items.length) {
+    box.append(h('p', { class: 'muted small' }, '还没有方程。在上面输入一个，点「提交」或按回车。'));
+    return;
+  }
+  const is3d = M.items.some((it) => it.needs3d);
+  const list = h('ul', { class: 'multi-list' });
+  for (const it of M.items) {
+    const mf = new MathfieldElement();
+    mf.readOnly = true;
+    mf.value = it.display;
+    list.append(h('li', {},
+      h('i', { style: `background:${it.color}` }),
+      h('div', { class: 'multi-eq' }, mf,
+        ...(it.kind === 'line' ? [h('div', { class: 'multi-tag' }, '空间直线')] : is3d && !it.needs3d ? [h('div', { class: 'multi-tag' }, '在空间里是柱面')] : [])),
+      h('button', { type: 'button', title: '放回输入框修改', onclick: () => { multiField.value = it.tex; removeMulti([it]); multiField.focus(); } }, '编辑'),
+      h('button', { type: 'button', title: '从图中删除', 'aria-label': '删除', onclick: () => removeMulti([it]) }, '×')));
+  }
+  box.append(list);
+}
+
+function initMulti() {
+  multiField = new MathfieldElement();
+  multiField.mathVirtualKeyboardPolicy = 'manual';
+  multiField.setAttribute('aria-label', '方程');
+  multiField.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitMulti(); } }, true);
+  multiField.addEventListener('input', () => { $('#multi-err').textContent = ''; });
+  $('#multi-field').append(multiField);
+  $('#multi-submit').addEventListener('click', submitMulti);
+  $('#multi-clear').addEventListener('click', () => removeMulti(state.multi.items));
+  $('#multi-labels').addEventListener('change', (e) => { state.multi.showLabels = e.target.checked; updateMulti(); });
+
+  const rbox = $('#multi-ranges');
+  ['x', 'y', 'z'].forEach((name, i) => {
+    const err = h('div', { class: 'err' });
+    const mk = (j) => h('input', {
+      type: 'text', value: state.multi.ranges[i][j], spellcheck: 'false',
+      oninput: (e) => {
+        state.multi.ranges[i][j] = e.target.value;
+        clearTimeout(multiTimer);
+        multiTimer = setTimeout(() => updateMulti(), 160);
+      },
+    });
+    const row = h('div', { class: 'range' }, h('span', {}, `${name} ∈ [`), mk(0), h('span', {}, ','), mk(1), h('span', {}, ']'));
+    rbox.append(row, err);
+    multiRangeEls.push({ row, err });
+  });
+  renderMultiList();
+}
 
 // ---------- 悬停 ----------
 
@@ -1018,6 +1200,16 @@ function loadPreset(index) {
 function setMode(mode) {
   state.mode = mode;
   document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
+  $('#app').classList.toggle('multi', mode === 'multi');
+  if (mode === 'multi') {
+    clearTimeout(timer);
+    $('#uniform').checked = state.uniform.multi ?? true;
+    state.params = state.multi.params;
+    paramNames = '\u0000';
+    viewer.setHover(null);
+    updateMulti({ resetCamera: true, animate: true });
+    return;
+  }
   const sel = $('#preset');
   sel.replaceChildren(...PRESETS[mode].map((p, i) => h('option', { value: String(i) }, p.name)));
   const isSurface = isSurfaceMode(mode);
@@ -1040,6 +1232,10 @@ function init() {
     if (m.group !== group) { group = m.group; modes.append(h('div', { class: 'mode-group' }, group)); }
     modes.append(h('button', { type: 'button', 'data-mode': key, onclick: () => setMode(key) }, m.label));
   }
+
+  modes.append(h('div', { class: 'mode-group' }, '多个方程'),
+    h('button', { type: 'button', class: 'wide', 'data-mode': 'multi', onclick: () => setMode('multi') }, '连续输入方程'));
+  initMulti();
 
   $('#preset').addEventListener('change', (e) => loadPreset(Number(e.target.value)));
 

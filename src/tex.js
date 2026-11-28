@@ -356,6 +356,26 @@ export function parseEquation(src) {
   return { k: 'bin', op: '-', a: parseTokens(left), b: parseTokens(right) };
 }
 
+// 按等号拆成几段，各自解析成语法树；“A = B = C” 这样的连等式给出三段
+export function parseChain(src) {
+  const parts = [[]];
+  for (const k of tokenize(src)) {
+    if (isEq(k)) parts.push([]);
+    else parts[parts.length - 1].push(k);
+  }
+  if (parts.length > 1 && parts.some((p) => !p.length)) throw new TexError('等号两边都要有式子');
+  return parts.map(parseTokens);
+}
+
+// 语法树里出现过的变量名
+export function usedVars(ast, out = new Set()) {
+  if (!ast || typeof ast !== 'object') return out;
+  if (Array.isArray(ast)) { ast.forEach((n) => usedVars(n, out)); return out; }
+  if (ast.k === 'var') out.add(ast.name);
+  for (const val of Object.values(ast)) usedVars(val, out);
+  return out;
+}
+
 // 运行时辅助函数
 const H = {
   // 有理数次幂 a^(p/q)，q 为奇数时允许负底数（这样 x^{1/3}、x^{2/3} 在负半轴也有图像）
