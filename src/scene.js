@@ -42,9 +42,24 @@ export function fmtTick(v) {
   return String(parseFloat(v.toPrecision(6)));
 }
 
-const GRID = 0xe2e6eb;
-const FRAME = 0xb6bdc7;
-const AXIS = 0x39424e;
+// 浅色 / 深色两套场景配色
+const THEMES = {
+  light: { bg: 0xffffff, grid: 0xe2e6eb, frame: 0xb6bdc7, axis: 0x39424e },
+  dark: { bg: 0x14171b, grid: 0x2a3038, frame: 0x4a5361, axis: 0xc3cad4 },
+};
+let dark = false;
+let theme = THEMES.light;
+
+// 深色背景上，把偏暗的颜色提亮（色相、饱和度不变），浅色主题下原样返回
+export function themeColor(c) {
+  const col = new THREE.Color(c);
+  if (dark) {
+    const hsl = col.getHSL({}, THREE.SRGBColorSpace);
+    if (hsl.l < 0.5) col.setHSL(hsl.h, hsl.s, 0.5 + (0.5 - hsl.l) * 0.4, THREE.SRGBColorSpace);
+  }
+  return col;
+}
+export const themeCss = (c) => `#${themeColor(c).getHexString()}`;
 const CURVE_W = 3.6; // 曲线线宽（像素）
 const DOT_R = CURVE_W; // 圆点直径是曲线线宽的 2 倍；带 screen 标记的物体，几何尺寸以像素为单位
 
@@ -55,7 +70,7 @@ export class Viewer {
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setClearColor(0xffffff);
+    this.renderer.setClearColor(theme.bg);
     this.renderer.localClippingEnabled = true;
     el.appendChild(this.renderer.domElement);
 
@@ -125,6 +140,13 @@ export class Viewer {
       if (this.dirty && this.frame % 3 === 0) { this.dirty = false; this.declutter(); }
     };
     loop();
+  }
+
+  // 只换配色；已经画出来的图形要由调用方重画一遍
+  setTheme(isDark) {
+    dark = isDark;
+    theme = isDark ? THEMES.dark : THEMES.light;
+    this.renderer.setClearColor(theme.bg);
   }
 
   resize() {
@@ -210,7 +232,7 @@ export class Viewer {
     g.setPositions(worldPairs);
     if (colors) g.setColors(colors);
     const m = new LineMaterial({
-      color: colors ? 0xffffff : color, linewidth: width, vertexColors: !!colors,
+      color: colors ? 0xffffff : themeColor(color), linewidth: width, vertexColors: !!colors,
       dashed, dashSize: 0.25, gapSize: 0.15, transparent: opacity < 1, opacity,
     });
     const line = new LineSegments2(g, m);
@@ -254,14 +276,14 @@ export class Viewer {
       const grid = [];
       xt.forEach((x) => grid.push([x, min[1], 0], [x, max[1], 0]));
       yt.forEach((y) => grid.push([min[0], y, 0], [max[0], y, 0]));
-      g.add(this.thinLines(grid, GRID));
+      g.add(this.thinLines(grid, theme.grid));
       g.add(this.thinLines([
         [min[0], min[1], 0], [max[0], min[1], 0], [max[0], min[1], 0], [max[0], max[1], 0],
         [max[0], max[1], 0], [min[0], max[1], 0], [min[0], max[1], 0], [min[0], min[1], 0],
-      ], FRAME));
+      ], theme.frame));
       const x0 = min[0] <= 0 && max[0] >= 0 ? 0 : min[0];
       const y0 = min[1] <= 0 && max[1] >= 0 ? 0 : min[1];
-      const ax = this.fatLines(this.polylineWorld([[min[0], y0, 0], [max[0], y0, 0]]).concat(this.polylineWorld([[x0, min[1], 0], [x0, max[1], 0]])), { color: AXIS, width: 1.6 });
+      const ax = this.fatLines(this.polylineWorld([[min[0], y0, 0], [max[0], y0, 0]]).concat(this.polylineWorld([[x0, min[1], 0], [x0, max[1], 0]])), { color: theme.axis, width: 1.6 });
       ax.position.z = -0.01;
       g.add(ax);
       const crossing = x0 === 0 && y0 === 0;
@@ -284,7 +306,7 @@ export class Viewer {
     zt.forEach((z) => grid.push([min[0], min[1], z], [min[0], max[1], z], [min[0], max[1], z], [max[0], max[1], z]));
     yt.forEach((y) => grid.push([min[0], y, min[2]], [min[0], y, max[2]]));
     xt.forEach((x) => grid.push([x, max[1], min[2]], [x, max[1], max[2]]));
-    g.add(this.thinLines(grid, GRID));
+    g.add(this.thinLines(grid, theme.grid));
     const c = (i, j, k) => [i ? max[0] : min[0], j ? max[1] : min[1], k ? max[2] : min[2]];
     const edges = [];
     for (const [a, b] of [
@@ -292,7 +314,7 @@ export class Viewer {
       [[0, 0, 0], [0, 1, 0]], [[1, 0, 0], [1, 1, 0]], [[0, 0, 1], [0, 1, 1]], [[1, 0, 1], [1, 1, 1]],
       [[0, 0, 0], [0, 0, 1]], [[1, 0, 0], [1, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 1, 0], [1, 1, 1]],
     ]) edges.push(c(...a), c(...b));
-    g.add(this.thinLines(edges, FRAME));
+    g.add(this.thinLines(edges, theme.frame));
 
     const ox = new THREE.Vector3(0, -0.15, 0.55); // x 轴刻度：沿 y=ymin 这条边，往外挪一点
     const oy = new THREE.Vector3(0.55, -0.15, 0);
@@ -314,7 +336,7 @@ export class Viewer {
       const wa = this.toWorld(a);
       const tip = this.toWorld(b).add(dir.clone().multiplyScalar(0.9));
       pairs.push(wa.x, wa.y, wa.z, tip.x, tip.y, tip.z);
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.36, 16), new THREE.MeshBasicMaterial({ color: AXIS }));
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.36, 16), new THREE.MeshBasicMaterial({ color: theme.axis }));
       cone.position.copy(tip);
       cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
       g.add(cone);
@@ -322,7 +344,7 @@ export class Viewer {
       name.position.copy(tip).add(dir.multiplyScalar(0.45));
       g.add(name);
     }
-    g.add(this.fatLines(pairs, { color: AXIS, width: 2.2 }));
+    g.add(this.fatLines(pairs, { color: theme.axis, width: 2.2 }));
     if (o.every((v) => v === 0)) g.add(this.label('O', o, 'tick tick-origin', null, [1, 0]));
   }
 
@@ -374,7 +396,7 @@ export class Viewer {
       const line = this.fatLines(pos, { color, width: CURVE_W, colors: col });
       this.plotGroup.add(line);
       // 绘制动画：按线段顺序逐段画出，笔尖处跟一个小圆点
-      const pen = new THREE.Mesh(new THREE.SphereGeometry(DOT_R, 16, 12), new THREE.MeshBasicMaterial({ color }));
+      const pen = new THREE.Mesh(new THREE.SphereGeometry(DOT_R, 16, 12), new THREE.MeshBasicMaterial({ color: themeColor(color) }));
       pen.userData.screen = true;
       pen.visible = false;
       this.plotGroup.add(pen);
@@ -450,7 +472,7 @@ export class Viewer {
     g.setIndex(index);
     g.computeVertexNormals();
     const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
-      vertexColors: !layer, color: layer ? layer.color : 0xffffff, side: THREE.DoubleSide, clippingPlanes: planes,
+      vertexColors: !layer, color: layer ? themeColor(layer.color) : 0xffffff, side: THREE.DoubleSide, clippingPlanes: planes,
       polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
     this.plotGroup.add(mesh);
@@ -535,7 +557,7 @@ export class Viewer {
     g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     if (!layer) g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
-    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: !layer, color: layer ? layer.color : 0xffffff, side: THREE.DoubleSide }));
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: !layer, color: layer ? themeColor(layer.color) : 0xffffff, side: THREE.DoubleSide }));
     this.plotGroup.add(m);
     if (!layer) this.implicitMesh = m;
     // 绘制动画：一个水平裁剪面从坐标框底部升到顶部
@@ -587,7 +609,7 @@ export class Viewer {
       this.plotGroup.add(line);
       if (gd.label) {
         const o = this.label(gd.label, at(hi - 0.06 * (hi - lo)), 'guide-label');
-        o.element.style.color = gd.color;
+        o.element.style.color = themeCss(gd.color);
         this.plotGroup.add(o);
       }
     }
@@ -609,14 +631,14 @@ export class Viewer {
     }
     const geo = new THREE.SphereGeometry(DOT_R, 20, 14);
     for (const g of groups) {
-      const dot = new THREE.Mesh(geo.clone(), new THREE.MeshBasicMaterial({ color: g.color }));
+      const dot = new THREE.Mesh(geo.clone(), new THREE.MeshBasicMaterial({ color: themeColor(g.color) }));
       dot.position.copy(g.w);
       dot.userData.screen = true;
       this.markerGroup.add(dot);
       const el = document.createElement('div');
       el.className = 'feat';
       const inner = document.createElement('span');
-      inner.style.borderColor = g.color;
+      inner.style.borderColor = themeCss(g.color);
       const short = g.names.join(' · ');
       const full = short + (showCoords ? `  ${g.coord}` : '');
       inner.textContent = full;
@@ -776,14 +798,14 @@ export class Viewer {
       const coneLen = 13;
       const shaft = dir.clone().multiplyScalar(len - coneLen);
       grp.add(this.fatLines([0, 0, 0, shaft.x, shaft.y, shaft.z], { color: ar.color, width: 2 }));
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(4.5, coneLen, 16), new THREE.MeshBasicMaterial({ color: ar.color }));
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(4.5, coneLen, 16), new THREE.MeshBasicMaterial({ color: themeColor(ar.color) }));
       cone.position.copy(dir).multiplyScalar(len - coneLen / 2);
       cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
       grp.add(cone);
       if (ar.name) {
         const el = document.createElement('div');
         el.className = 'arrow-name';
-        el.style.color = `#${new THREE.Color(ar.color).getHexString()}`;
+        el.style.color = themeCss(ar.color);
         el.textContent = ar.name;
         const o = new CSS2DObject(el);
         o.position.copy(dir).multiplyScalar(len + 12);

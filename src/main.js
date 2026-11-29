@@ -5,7 +5,7 @@ import { compileTex, compileEquation, evalConstant } from './tex.js';
 import { analyzePlane, analyzeSpace, criticalPoints, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
 import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } from './implicit.js';
 import { detectConic, findAsymptotes } from './conic.js';
-import { Viewer, ramp } from './scene.js';
+import { Viewer, ramp, themeCss } from './scene.js';
 import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './multi.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
@@ -957,9 +957,9 @@ function labelOf(it) {
     const mf = new MathfieldElement();
     mf.readOnly = true;
     mf.value = it.display;
-    mf.style.borderColor = it.color;
     it.labelEl = h('div', { class: 'eq-label' }, mf);
   }
+  it.labelEl.firstChild.style.borderColor = themeCss(it.color); // 颜色随主题变
   return it.labelEl;
 }
 
@@ -1009,7 +1009,7 @@ function renderMultiList() {
     mf.readOnly = true;
     mf.value = it.display;
     list.append(h('li', {},
-      h('i', { style: `background:${it.color}` }),
+      h('i', { style: `background:${themeCss(it.color)}` }),
       h('div', { class: 'multi-eq' }, mf,
         ...(it.kind === 'line' ? [h('div', { class: 'multi-tag' }, '空间直线')] : is3d && !it.needs3d ? [h('div', { class: 'multi-tag' }, '在空间里是柱面')] : [])),
       h('button', { type: 'button', title: '放回输入框修改', onclick: () => { multiField.value = it.tex; removeMulti([it]); multiField.focus(); } }, '编辑'),
@@ -1126,7 +1126,7 @@ function renderFeatureList(built) {
       onclick: () => { pinned = true; showDetail(built.featureParam(f), true); },
       title: '点击在图上定位',
     },
-    h('i', { style: `background:${meta.color}` }),
+    h('i', { style: `background:${themeCss(meta.color)}` }),
     h('b', {}, (f.label ?? meta.name) + (f.atEnd ? '（端点）' : f.onEdge ? '（边界）' : '')),
     h('span', {}, coord(f.p, dims, built.size)),
     h('em', {}, extra)));
@@ -1260,6 +1260,22 @@ function init() {
   $('#fullscreen').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else $('#stage').requestFullscreen();
+  });
+
+  // 主题：index.html 里已按上次的选择（没有就跟随系统）设好 data-theme
+  const root = document.documentElement;
+  const applyTheme = (name) => {
+    root.dataset.theme = name;
+    viewer.setTheme(name === 'dark');
+    $('#theme').textContent = name === 'dark' ? '浅色模式' : '深色模式';
+  };
+  applyTheme(root.dataset.theme === 'dark' ? 'dark' : 'light');
+  $('#theme').addEventListener('click', () => {
+    const name = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('theme', name); } catch { /* 存不了就只在本次生效 */ }
+    applyTheme(name);
+    update();
+    renderMultiList();
   });
 
   setMode('fx');

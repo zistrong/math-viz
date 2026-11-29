@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>曲线与曲面演示</title>
     <link rel="icon" href="data:," />
+    <script>
+      // 先于样式定好主题，避免加载时闪一下
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem('theme'); } catch (e) {}
+        if (t !== 'dark' && t !== 'light') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        document.documentElement.dataset.theme = t;
+      })();
+    </script>
   </head>
   <body>
     <div id="app">
@@ -77,6 +86,7 @@
           <button type="button" id="replay">重播动画</button>
           <button type="button" id="reset">重置视角</button>
           <button type="button" id="fullscreen">全屏</button>
+          <button type="button" id="theme">深色模式</button>
         </div>
         <div id="readout"></div>
         <div id="legend" hidden></div>
