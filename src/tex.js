@@ -76,6 +76,16 @@ export function tokenize(src) {
     if (/[0-9.]/.test(c)) {
       let j = i;
       while (j < src.length && /[0-9.]/.test(src[j])) j++;
+      // 科学计数法：e/E 后必须紧跟可选符号和至少一位数字才并入数字。
+      // 否则 e 仍按自然常数处理，例如 2e^{-x^2} 是 2·e^(−x²)。
+      if (j < src.length && /[eE]/.test(src[j])) {
+        let k = j + 1;
+        if (k < src.length && /[+-]/.test(src[k])) k++;
+        if (k < src.length && /[0-9]/.test(src[k])) {
+          while (k < src.length && /[0-9]/.test(src[k])) k++;
+          j = k;
+        }
+      }
       push('num', src.slice(i, j));
       i = j;
       continue;
@@ -216,8 +226,9 @@ class Parser {
     if (!k) throw new TexError('公式不完整');
     if (k.type === 'sym' && k.value === '{') return this.parsePrimary();
     if (k.type === 'sym' && k.value === '-') { this.i++; return neg(this.parseScriptArg()); }
-    if (k.type === 'num') {
-      if (k.value.length > 1 && /^[0-9]/.test(k.value)) {
+      if (k.type === 'num') {
+        // 只对纯数字串应用 TeX 的「取首位」规则；"1e3" 这类科学计数法要整体解析
+        if (k.value.length > 1 && /^[0-9]/.test(k.value) && /^[0-9.]+$/.test(k.value)) {
         const d = k.value[0];
         this.t[this.i] = { type: 'num', value: k.value.slice(1) };
         return num(Number(d));

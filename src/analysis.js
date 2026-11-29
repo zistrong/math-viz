@@ -395,7 +395,8 @@ export function analyzeSpace(r, t0, t1, { N = 1600 } = {}) {
   return { T, P, K, broken, closed, features, h, dt };
 }
 
-// z=f(x,y) 的临界点：在网格上找 |∇f|² 的局部极小，用牛顿法细化，再按 Hessian 分类
+// z=f(x,y) 的临界点：在网格上找 |∇f|² 的局部极小，用牛顿法细化，再按 Hessian 分类。
+// Hessian 退化时（如猴鞍面）牛顿法与二阶判别都失效，改用 |∇f|² 下降细化 + 邻域符号采样分类。
 export function criticalPoints(f, x0, x1, y0, y1, { n = 64 } = {}) {
   const dx = (x1 - x0) / n;
   const dy = (y1 - y0) / n;
@@ -405,6 +406,7 @@ export function criticalPoints(f, x0, x1, y0, y1, { n = 64 } = {}) {
     (f(x + hx, y) - f(x - hx, y)) / (2 * hx),
     (f(x, y + hy) - f(x, y - hy)) / (2 * hy),
   ];
+  const g2At = (x, y) => { const [gx, gy] = grad(x, y); return gx * gx + gy * gy; };
   const Hx = (x1 - x0) * 1e-3;
   const Hy = (y1 - y0) * 1e-3;
   const hess = (x, y) => {
@@ -455,11 +457,13 @@ export function criticalPoints(f, x0, x1, y0, y1, { n = 64 } = {}) {
       let x = x0 + i * dx;
       let y = y0 + j * dy;
       let ok = true;
+      let degenerate = false;
       for (let it = 0; it < 40; it++) {
         const [gx, gy] = grad(x, y);
         const [a, b, c] = hess(x, y);
+        const hn = Math.sqrt(a * a + b * b + 2 * c * c);
         const det = a * b - c * c;
-        if (!Number.isFinite(det) || Math.abs(det) < 1e-300) { ok = false; break; }
+        if (!(hn > 1e-12) || Math.abs(det) < 1e-8 * hn * hn) { degenerate = true; break; }
         let sx = -(b * gx - c * gy) / det;
         let sy = -(a * gy - c * gx) / det;
         const len = Math.hypot(sx / dx, sy / dy);
@@ -469,17 +473,71 @@ export function criticalPoints(f, x0, x1, y0, y1, { n = 64 } = {}) {
         if (len < 1e-9) break;
       }
       if (!ok) continue;
+
+      if (degenerate) {
+        // 牛顿法在退化点不可用：沿 |∇f|² 做带回退的下降，把网格点细化到临界点附近
+        let cur = g2At(x, y);
+        const e = 1e-5 * Math.min(dx, dy);
+        for (let it = 0; it < 40; it++) {
+          const px = (g2At(x + e, y) - g2At(x - e, y)) / (2 * e);
+          const py = (g2At(x, y + e) - g2At(x, y - e)) / (2 * e);
+          const plen = Math.hypot(px, py);
+          if (!(plen > 0)) break;
+          let step = 0.25 * Math.min(dx, dy);
+          let nx = x, ny = y, nv = cur;
+          for (let halve = 0; halve < 12; halve++) {
+            nx = x - step * px / plen;
+            ny = y - step * py / plen;
+            nv = g2At(nx, ny);
+            if (nv < cur) break;
+            step *= 0.5;
+          }
+          if (!(nv < cur)) break;
+          x = nx; y = ny; cur = nv;
+          if (step < 1e-10 * Math.min(dx, dy)) break;
+        }
+      }
+
       const [gx, gy] = grad(x, y);
       if (!(Math.hypot(gx, gy) < 1e-7 * (1 + gMax))) continue;
       const [a, b, c] = hess(x, y);
       const hn = Math.sqrt(a * a + b * b + 2 * c * c);
-      if (!(hn > 1e-4 * curvScale)) continue; // 平坦区域
       const det = a * b - c * c;
-      if (Math.abs(det) < 1e-6 * hn * hn) continue; // 退化临界点，无法用二阶导数判别
-      const type = det < 0 ? 'saddle' : a > 0 ? 'min' : 'max';
-      if (found.some((q) => Math.hypot((q.x - x) / dx, (q.y - y) / dy) < 0.05)) continue;
       const z = f(x, y);
-      if (Number.isFinite(z)) found.push({ type, x, y, z, det, fxx: a, fyy: b, fxy: c });
+      if (!Number.isFinite(z)) continue;
+      let type;
+      if (!degenerate && hn > 1e-4 * curvScale && Math.abs(det) >= 1e-6 * hn * hn) {
+        type = det < 0 ? 'saddle' : a > 0 ? 'min' : 'max';
+      } else {
+        // 退化临界点：在小圆上采样 f−f(p) 的符号。同时要求各方向 |∇f|² 都明显非零，
+        // 否则是临界线（如 x²、x³ 的整条直线）而不是孤立临界点。
+        const r = 0.5 * Math.min(dx, dy);
+        const M = 24;
+        const diffs = [];
+        const gs = [];
+        for (let k = 0; k < M; k++) {
+          const ang = 2 * Math.PI * k / M;
+          const px = x + r * Math.cos(ang);
+          const py = y + r * Math.sin(ang);
+          const fv = f(px, py);
+          const gv = g2At(px, py);
+          if (!Number.isFinite(fv) || !Number.isFinite(gv)) { diffs.length = 0; break; }
+          diffs.push(fv - z);
+          gs.push(gv);
+        }
+        if (diffs.length !== M) continue;
+        const meanG = gs.reduce((s, q) => s + q, 0) / M;
+        if (!(meanG > 0) || !(Math.min(...gs) > 1e-3 * meanG)) continue;
+        const amp = Math.max(...diffs.map(Math.abs));
+        if (!(amp > 1e-12 * (1 + Math.abs(z)))) continue;
+        const tol = 1e-3 * amp;
+        let pos = 0, neg = 0;
+        for (const d of diffs) { if (d > tol) pos++; else if (d < -tol) neg++; }
+        if (pos === 0 && neg === 0) continue;
+        type = pos > 0 && neg > 0 ? 'saddle' : pos > 0 ? 'min' : 'max';
+      }
+      if (found.some((q) => Math.hypot((q.x - x) / dx, (q.y - y) / dy) < 0.05)) continue;
+      found.push({ type, x, y, z, det, fxx: a, fyy: b, fxy: c });
     }
   }
   return found;

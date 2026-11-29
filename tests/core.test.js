@@ -72,6 +72,23 @@ describe('TeX 解析', () => {
     expect(evalConstant('-\\pi/2')).toBeCloseTo(-Math.PI / 2, 12);
     expect(() => evalConstant('a')).toThrow();
   });
+
+  it('科学计数法', () => {
+    for (const [src, v] of [
+      ['1e3', 1000], ['1E3', 1000], ['2e-3', 0.002], ['1e-5', 1e-5],
+      ['3.5e2', 350], ['1.5e+2', 150], ['-1e-3', -0.001],
+    ]) expect(evalConstant(src)).toBeCloseTo(v, 12);
+    expect(ev('1e3x', { x: 2 })).toBeCloseTo(2000, 12);
+    // 指数位置的科学计数法要整体解析，不能拆成 x^1·e·1
+    expect(ev('x^1e1', { x: 2 })).toBeCloseTo(1024, 9);
+    expect(ev('x^{2e1}', { x: 2 })).toBe(2 ** 20);
+    // e 后面不是数字时仍是自然常数
+    expect(ev('1e', {})).toBeCloseTo(Math.E, 12);
+    expect(ev('2e^{-x^2}', { x: 1 })).toBeCloseTo(2 * Math.exp(-1), 12);
+    expect(ev('(x^2+3y^2)e^{-x^2-y^2}', { x: 1, y: 1 })).toBeCloseTo(4 * Math.exp(-2), 12);
+    // TeX 原有的 x^12 = x^1·2 规则保持不变
+    expect(ev('x^12', { x: 3 })).toBe(6);
+  });
 });
 
 const types = (A, type) => A.features.filter((f) => f.type === type);
@@ -242,5 +259,26 @@ describe('曲面', () => {
   it('平面和抛物柱面没有孤立临界点', () => {
     expect(criticalPoints((x, y) => x + y, -2, 2, -2, 2)).toHaveLength(0);
     expect(criticalPoints((x) => x * x, -2, 2, -2, 2)).toHaveLength(0);
+  });
+
+  it('猴鞍面 x³−3xy²：Hessian 退化仍标出鞍点', () => {
+    for (const n of [64, 100]) {
+      const c = criticalPoints((x, y) => x ** 3 - 3 * x * y * y, -1.5, 1.5, -1.5, 1.5, { n });
+      expect(c).toHaveLength(1);
+      expect(c[0].type).toBe('saddle');
+      expect(c[0].x).toBeCloseTo(0, 4);
+      expect(c[0].y).toBeCloseTo(0, 4);
+    }
+  });
+
+  it('其他退化临界点：x⁴+y⁴ 极小、x⁴−y⁴ 鞍点', () => {
+    const mn = criticalPoints((x, y) => x ** 4 + y ** 4, -1, 1, -1, 1);
+    expect(mn.filter((q) => q.type === 'min')).toHaveLength(1);
+    const sd = criticalPoints((x, y) => x ** 4 - y ** 4, -1, 1, -1, 1);
+    expect(sd.filter((q) => q.type === 'saddle')).toHaveLength(1);
+  });
+
+  it('退化的临界线不误标为孤立临界点', () => {
+    expect(criticalPoints((x, y) => x ** 3, -2, 2, -2, 2)).toHaveLength(0);
   });
 });
