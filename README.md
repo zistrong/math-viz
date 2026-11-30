@@ -145,3 +145,7 @@ public/
 ```
 
 `exprs` 的个数和 `ranges` 的个数要和该类型的公式数、区间数一致；`params` 可以省略。
+
+## 开源协议
+
+本项目以 [MIT License](LICENSE) 发布。
