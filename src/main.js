@@ -7,6 +7,9 @@ import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } f
 import { detectConic, findAsymptotes } from './conic.js';
 import { Viewer, ramp, themeCss } from './scene.js';
 import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './multi.js';
+import { pack, unpack, encodeShare, decodeShare } from './share.js';
+import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance } from './sliders.js';
+import { snapshot } from './snapshot.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
 MathfieldElement.soundsDirectory = null;
@@ -54,7 +57,8 @@ const PRESETS = {
   fx: [
     { name: '三次函数', exprs: ['x^3-3x'], ranges: [['-2.5', '2.5']] },
     { name: '正弦', exprs: ['\\sin x'], ranges: [['-2pi', '2pi']] },
-    { name: '带参数的正弦 a·sin(bx)', exprs: ['a\\sin\\left(bx\\right)'], ranges: [['-2pi', '2pi']], params: { a: 1.5, b: 2 } },
+    { name: '带参数的正弦 a·sin(bx)', exprs: ['a\\sin\\left(bx\\right)'], ranges: [['-2pi', '2pi']], params: { a: 1.5, b: 2 },
+      sliders: { a: ['0', '3', '0.05'], b: ['0.5', '4', '0.05'] } },
     { name: '钟形曲线', exprs: ['e^{-x^2}'], ranges: [['-3', '3']] },
     { name: '有理函数', exprs: ['\\frac{x}{1+x^2}'], ranges: [['-5', '5']] },
     { name: '衰减振荡', exprs: ['e^{-\\frac{x}{4}}\\sin\\left(2x\\right)'], ranges: [['0', '10']] },
@@ -73,8 +77,10 @@ const PRESETS = {
   polar: [
     { name: '心形线', exprs: ['1+\\cos\\theta'], ranges: [['0', '2pi']] },
     { name: '四叶玫瑰线', exprs: ['\\cos\\left(2\\theta\\right)'], ranges: [['0', '2pi']] },
+    { name: '玫瑰线 r = cos(nθ)（n 取整数）', exprs: ['\\cos\\left(n\\theta\\right)'], ranges: [['0', '2pi']], params: { n: 3 }, sliders: { n: ['1', '8', '1', 8] } },
     { name: '阿基米德螺线', exprs: ['\\frac{\\theta}{2}'], ranges: [['0', '6pi']] },
-    { name: '圆锥曲线 r = 2/(1+a·cosθ)', exprs: ['\\frac{2}{1+a\\cos\\theta}'], ranges: [['0', '2pi']], params: { a: 0.6 } },
+    { name: '圆锥曲线 r = 2/(1+a·cosθ)', exprs: ['\\frac{2}{1+a\\cos\\theta}'], ranges: [['0', '2pi']], params: { a: 0.6 },
+      sliders: { a: ['0', '2', '0.01', 8] } },
     { name: '双纽线型 r = 1+2cosθ', exprs: ['1+2\\cos\\theta'], ranges: [['0', '2pi']] },
   ],
   imp2: [
@@ -354,6 +360,7 @@ const state = {
   exprs: [],
   ranges: [],
   params: {}, // 名称 → 数值
+  sliders: {}, // 名称 → 滑块设置 { min, max, step, period }，没有的用默认设置
   toggles: { extrema: true, inflection: true, zero: true, curvature: true, conic: true, asymptote: true },
   showCoords: true,
   color: { curve: 'plain', surface: 'height' },
@@ -361,7 +368,7 @@ const state = {
   animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   uniform: {}, // 每种类型各自记住
   // “连续输入方程”菜单：已提交的方程、共用的坐标范围、参数值
-  multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, showLabels: true },
+  multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, sliders: {}, showLabels: true },
 };
 
 const MULTI_COLORS = ['#1d5fd1', '#e8590c', '#2f9e44', '#c2255c', '#7048e8', '#0c8599', '#a0721a', '#5b6573'];
@@ -806,6 +813,7 @@ function buildImplicit3(fns, ranges, P) {
 
 function update({ resetCamera = false, animate = false } = {}) {
   if (state.mode === 'multi') return updateMulti({ resetCamera });
+  scheduleSave();
   const mode = MODES[state.mode];
   let failed = false;
 
@@ -869,7 +877,116 @@ function update({ resetCamera = false, animate = false } = {}) {
 }
 
 let timer = null;
-const scheduleUpdate = () => { clearTimeout(timer); timer = setTimeout(() => update({ animate: true }), 160); };
+const scheduleUpdate = () => { syncPresetSelect(); clearTimeout(timer); timer = setTimeout(() => update({ animate: true }), 160); };
+
+// ---------- 网址里的状态（刷新不丢、复制链接分享） ----------
+
+const LAYOUT = Object.fromEntries([
+  ...Object.entries(MODES).map(([k, m]) => [k, { fields: m.fields.length, ranges: m.ranges.length }]),
+  ['multi', { ranges: 3 }],
+]);
+let saveTimer = null;
+let savedHash = null; // 最近一次由本页写进网址的 hash；hashchange 时用来区分是不是别人改的
+let restoring = false;
+
+function currentShare() {
+  const multi = state.mode === 'multi';
+  const s = {
+    mode: state.mode,
+    params: { ...state.params },
+    sliders: { ...state.sliders },
+    uniform: state.uniform[state.mode],
+    camera: viewer.getView(),
+  };
+  if (multi) {
+    Object.assign(s, { equations: state.multi.items.map((it) => it.tex), ranges: state.multi.ranges, showLabels: state.multi.showLabels });
+  } else {
+    Object.assign(s, {
+      exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords,
+      color: state.color[isSurfaceMode(state.mode) ? 'surface' : 'curve'],
+    });
+  }
+  return s;
+}
+
+async function saveNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (restoring) return;
+  const hash = `#s=${await encodeShare(pack(currentShare()))}`;
+  if (hash !== location.hash) history.replaceState(null, '', hash);
+  savedHash = location.hash;
+}
+// 播放参数、拖动视角时会频繁调用，攒一下再写
+function scheduleSave() {
+  if (restoring) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 400);
+}
+
+// 按网址里的状态还原；网址里没有或读不出来时返回 false
+async function restoreFromHash() {
+  const m = /^#s=(.+)$/.exec(location.hash);
+  if (!m) return false;
+  const s = unpack(await decodeShare(m[1]), LAYOUT);
+  if (!s) { toast('链接里的图形数据读不出来（可能复制得不完整），先显示默认示例。'); return false; }
+  restoring = true;
+  try { applyShare(s); } finally { restoring = false; }
+  savedHash = location.hash;
+  return true;
+}
+
+function applyShare(s) {
+  stopPlay();
+  if (typeof s.uniform === 'boolean') state.uniform[s.mode] = s.uniform;
+  if (s.mode === 'multi') {
+    const M = state.multi;
+    M.ranges = s.ranges.map((r) => [...r]);
+    multiRangeEls.forEach((el, i) => { el.inputs[0].value = M.ranges[i][0]; el.inputs[1].value = M.ranges[i][1]; });
+    M.params = s.params;
+    M.sliders = s.sliders;
+    M.showLabels = s.showLabels;
+    $('#multi-labels').checked = s.showLabels;
+    M.items = [];
+    const bad = [];
+    for (const tex of s.equations) {
+      try { addMultiItem(tex); } catch { bad.push(tex); }
+    }
+    renderMultiList();
+    if (bad.length) toast(`链接里有 ${bad.length} 个方程无法识别，已跳过。`);
+    setMode('multi');
+  } else {
+    Object.assign(state.toggles, s.toggles);
+    state.showCoords = s.showCoords;
+    syncToggles();
+    const kind = isSurfaceMode(s.mode) ? 'surface' : 'curve';
+    if (s.color && COLOR_OPTIONS[kind].some(([v]) => v === s.color)) state.color[kind] = s.color;
+    setMode(s.mode, { exprs: s.exprs, ranges: s.ranges, params: s.params, sliders: s.sliders });
+  }
+  if (s.camera) viewer.setView(s.camera);
+}
+
+async function copyLink() {
+  await saveNow();
+  const url = location.href;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('链接已复制。打开它会看到和现在一样的图形、参数和视角。');
+  } catch {
+    window.prompt('复制下面的链接：', url);
+  }
+}
+
+// ---------- 提示条 ----------
+
+let toastTimer = null;
+function toast(text, ms = 3200) {
+  const el = $('#toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
+}
 
 // ---------- 连续输入方程 ----------
 
@@ -881,6 +998,7 @@ const multiRangeEls = [];
 // 把已提交的方程全部画在同一张图里。只要有一个方程是曲面，整张图就是三维的，
 // 这时只含 x、y 的方程画成柱面。only：只给这几个方程播放绘制动画。
 function updateMulti({ resetCamera = false, animate = false, only = null } = {}) {
+  scheduleSave();
   const M = state.multi;
   const dims = M.items.some((it) => it.needs3d) ? 3 : 2;
   multiRangeEls[2].row.hidden = dims === 2;
@@ -963,25 +1081,30 @@ function labelOf(it) {
   return it.labelEl;
 }
 
-function submitMulti() {
+// 识别方程并加到列表里（不重画）；识别不了时抛出带说明的错误
+function addMultiItem(tex) {
   const M = state.multi;
-  const tex = multiField.value.trim();
+  const item = { id: ++multiSeq, tex, ...classifyEquation(tex) };
+  if (item.kind === 'line') {
+    const P = { ...M.params };
+    for (const n of item.params) if (!(n in P)) P[n] = 1;
+    if (!lineOf(item, P)) throw new Error('连等式只能表示直线：每一段都要是 x、y、z 的一次式，而且不能互相平行，例如 x-5=y-6=z+9');
+  }
+  const used = new Set(M.items.map((it) => it.color));
+  item.color = MULTI_COLORS.find((c) => !used.has(c)) ?? MULTI_COLORS[M.items.length % MULTI_COLORS.length];
+  M.items.push(item);
+  return item;
+}
+
+function submitMulti() {
   let item;
   try {
-    item = { id: ++multiSeq, tex, ...classifyEquation(tex) };
-    if (item.kind === 'line') {
-      const P = { ...M.params };
-      for (const n of item.params) if (!(n in P)) P[n] = 1;
-      if (!lineOf(item, P)) throw new Error('连等式只能表示直线：每一段都要是 x、y、z 的一次式，而且不能互相平行，例如 x-5=y-6=z+9');
-    }
+    item = addMultiItem(multiField.value.trim());
   } catch (e) {
     $('#multi-err').textContent = e.message;
     return;
   }
   $('#multi-err').textContent = '';
-  const used = new Set(M.items.map((it) => it.color));
-  item.color = MULTI_COLORS.find((c) => !used.has(c)) ?? MULTI_COLORS[M.items.length % MULTI_COLORS.length];
-  M.items.push(item);
   multiField.value = '';
   renderMultiList();
   updateMulti({ animate: true, only: [item.id] });
@@ -1040,9 +1163,10 @@ function initMulti() {
         multiTimer = setTimeout(() => updateMulti(), 160);
       },
     });
-    const row = h('div', { class: 'range' }, h('span', {}, `${name} ∈ [`), mk(0), h('span', {}, ','), mk(1), h('span', {}, ']'));
+    const inputs = [mk(0), mk(1)];
+    const row = h('div', { class: 'range' }, h('span', {}, `${name} ∈ [`), inputs[0], h('span', {}, ','), inputs[1], h('span', {}, ']'));
     rbox.append(row, err);
-    multiRangeEls.push({ row, err });
+    multiRangeEls.push({ row, err, inputs });
   });
   renderMultiList();
 }
@@ -1066,6 +1190,69 @@ function onPick(pick, click) {
   }
   if (pinned) return;
   showDetail(pick ? current.pickToParam(pick) : null, false);
+}
+
+// ---------- 导出图片 ----------
+
+const stamp = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+};
+
+function makeImage() {
+  const scale = Number($('#export-scale').value) || 2;
+  const transparent = $('#export-transparent').checked;
+  return snapshot(viewer, [viewer.labels.domElement, $('#legend')], { scale, transparent });
+}
+
+function initExport() {
+  const btn = $('#export');
+  const menu = $('#export-menu');
+  const open = (on) => { menu.hidden = !on; btn.setAttribute('aria-expanded', String(on)); };
+  btn.addEventListener('click', () => open(menu.hidden));
+  document.addEventListener('pointerdown', (e) => { if (!menu.hidden && !menu.contains(e.target) && e.target !== btn) open(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.hidden) { open(false); btn.focus(); } });
+
+  const canCopy = typeof ClipboardItem === 'function' && navigator.clipboard && typeof navigator.clipboard.write === 'function';
+  $('#export-copy').hidden = !canCopy;
+
+  const busy = (on) => menu.querySelectorAll('button').forEach((b) => { b.disabled = on; });
+  const done = (r, what) => {
+    open(false);
+    toast(r.labelsMissing ? `${what}，但这个浏览器不支持把文字标注画进图片，图片里只有图形。` : `${what}。`);
+  };
+
+  $('#export-download').addEventListener('click', async () => {
+    busy(true);
+    try {
+      const r = await makeImage();
+      const url = URL.createObjectURL(r.blob);
+      const a = h('a', { href: url, download: `math-viz-${state.mode}-${stamp()}.png` });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      done(r, '图片已下载');
+    } catch (e) {
+      console.error(e);
+      toast(`导出失败：${e.message}`);
+    } finally { busy(false); }
+  });
+
+  $('#export-copy').addEventListener('click', async () => {
+    busy(true);
+    let r;
+    try {
+      // 要在点击的同一时刻调用 clipboard.write（Safari 的要求），图片内容随后再给
+      const blob = makeImage().then((x) => { r = x; return x.blob; });
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      done(r, '图片已复制，可以直接粘贴到讲义或幻灯片里');
+    } catch (e) {
+      console.error(e);
+      toast(`复制失败：${e.message}。可以改用“下载 PNG”。`);
+    } finally { busy(false); }
+  });
 }
 
 // ---------- 界面 ----------
@@ -1134,21 +1321,149 @@ function renderFeatureList(built) {
   el.append(list);
 }
 
+// ---------- 参数滑块 ----------
+
 let paramNames = '';
+const paramEls = new Map(); // 名称 → { slider, value, play }
+const playing = new Map(); // 正在播放的参数：名称 → { raw, dir }
+let playRaf = 0;
+let playLast = 0;
+
+const redraw = () => (state.mode === 'multi' ? updateMulti() : update());
+const specOf = (n) => state.sliders[n] ?? SLIDER_DEFAULT;
+// 滑块设置算成数值；设置不合法时用默认值
+function sliderOf(n) {
+  try { return resolveSlider(specOf(n)); } catch { return resolveSlider(SLIDER_DEFAULT); }
+}
+// 输入框里显示的数值：普通的十进制写法，能被原样读回
+const plain = (v) => String(Number(v.toPrecision(6)));
+
+// 把滑块、数值框和播放按钮同步到当前状态
+function syncParamEl(n) {
+  const el = paramEls.get(n);
+  if (!el) return;
+  const r = sliderOf(n);
+  Object.assign(el.slider, { min: String(r.min), max: String(r.max), step: String(r.step) });
+  el.slider.value = String(state.params[n]);
+  if (document.activeElement !== el.value) el.value.value = plain(state.params[n]);
+  const on = playing.has(n);
+  el.play.textContent = on ? '❚❚' : '▶';
+  el.play.title = on ? `暂停 ${n}` : `让 ${n} 在范围内来回变化`;
+  el.play.setAttribute('aria-label', el.play.title);
+  el.play.classList.toggle('on', on);
+}
+
+function stopPlay(n = null) {
+  if (n == null) playing.clear(); else playing.delete(n);
+  for (const k of paramEls.keys()) syncParamEl(k);
+  if (!playing.size && playRaf) { cancelAnimationFrame(playRaf); playRaf = 0; }
+}
+
+function togglePlay(n) {
+  if (playing.has(n)) { stopPlay(n); return; }
+  const r = sliderOf(n);
+  const v = state.params[n];
+  playing.set(n, { raw: v, dir: v >= r.max ? -1 : 1 });
+  syncParamEl(n);
+  if (!playRaf) { playLast = performance.now(); playRaf = requestAnimationFrame(playTick); }
+}
+
+function playTick(now) {
+  // 一帧最多按 0.1 秒算：重画很慢时放慢播放，而不是跳过中间的值
+  const dt = Math.min(0.1, (now - playLast) / 1000);
+  playLast = now;
+  let changed = false;
+  for (const [n, p] of playing) {
+    const r = sliderOf(n);
+    advance(p, dt, r);
+    const v = snap(p.raw, r);
+    if (v !== state.params[n]) { state.params[n] = v; syncParamEl(n); changed = true; }
+  }
+  if (changed) redraw();
+  playRaf = playing.size ? requestAnimationFrame(playTick) : 0;
+}
+
+function setParam(n, v) {
+  state.params[n] = v;
+  syncParamEl(n);
+  redraw();
+}
+
+// 改滑块设置；当前值不在新范围里时拉回范围内
+function setSlider(n, key, value, errEl) {
+  const spec = { ...specOf(n), [key]: value };
+  try {
+    const r = resolveSlider(spec);
+    errEl.textContent = '';
+    if (isDefaultSlider(spec)) delete state.sliders[n]; else state.sliders[n] = spec;
+    const p = playing.get(n);
+    if (p) p.raw = Math.min(r.max, Math.max(r.min, p.raw));
+    setParam(n, snap(state.params[n], r));
+  } catch (e) {
+    errEl.textContent = e.message;
+  }
+}
+
 function renderParams(names) {
   const key = names.join(',');
   const box = $('#params');
   if (key === paramNames) return;
   paramNames = key;
+  for (const n of [...playing.keys()]) if (!names.includes(n)) playing.delete(n);
   box.replaceChildren();
+  paramEls.clear();
   $('#params-section').hidden = !names.length;
   for (const n of names) {
-    const out = h('output', {}, fmt(state.params[n], 3));
+    // 新出现的参数：值要在滑块范围里
+    const r = sliderOf(n);
+    if (state.params[n] < r.min || state.params[n] > r.max) state.params[n] = snap(state.params[n], r);
+    const err = h('div', { class: 'err' });
     const slider = h('input', {
-      type: 'range', min: '-5', max: '5', step: '0.05', value: String(state.params[n]),
-      oninput: (e) => { state.params[n] = Number(e.target.value); out.textContent = fmt(state.params[n], 3); update(); },
+      type: 'range', 'aria-label': `参数 ${n}`,
+      oninput: (e) => { stopPlay(n); setParam(n, Number(e.target.value)); },
     });
-    box.append(h('label', { class: 'param' }, h('span', {}, `${n} =`), slider, out));
+    // 直接输入数值（可以写 pi/2 这样的式子）；超出范围时把范围扩大到包含它
+    const value = h('input', {
+      type: 'text', class: 'param-value', spellcheck: 'false', 'aria-label': `${n} 的值`,
+      onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); },
+      onchange: (e) => {
+        let v;
+        try { v = evalConstant(e.target.value); } catch (ex) { err.textContent = ex.message; return; }
+        err.textContent = '';
+        stopPlay(n);
+        const cur = sliderOf(n);
+        if (v < cur.min || v > cur.max) {
+          state.sliders[n] = { ...specOf(n), ...(v < cur.min ? { min: plain(v) } : { max: plain(v) }) };
+          renderCfg();
+        }
+        setParam(n, v);
+      },
+    });
+    const play = h('button', { type: 'button', class: 'param-play', onclick: () => togglePlay(n) });
+
+    // 设置：范围、步长、播放速度
+    const cfg = h('div', { class: 'param-cfg', hidden: true });
+    const cfgInput = (k, label, width) => h('label', {}, label, h('input', {
+      type: 'text', spellcheck: 'false', value: specOf(n)[k], style: `width:${width}em`,
+      oninput: (e) => setSlider(n, k, e.target.value, err),
+    }));
+    const renderCfg = () => {
+      const speed = h('select', { 'aria-label': '播放速度', onchange: (e) => setSlider(n, 'period', Number(e.target.value), err) },
+        ...PERIODS.map(([sec, t]) => h('option', { value: String(sec) }, t)));
+      speed.value = String(specOf(n).period);
+      cfg.replaceChildren(cfgInput('min', '从', 4.2), cfgInput('max', '到', 4.2), cfgInput('step', '步长', 3.6),
+        h('label', {}, '速度', speed));
+    };
+    renderCfg();
+    const gear = h('button', {
+      type: 'button', class: 'param-gear', title: `设置 ${n} 的范围、步长和播放速度`, 'aria-label': `设置 ${n}`, 'aria-expanded': 'false',
+      onclick: () => { cfg.hidden = !cfg.hidden; gear.setAttribute('aria-expanded', String(!cfg.hidden)); gear.classList.toggle('on', !cfg.hidden); },
+    }, '⚙');
+
+    box.append(h('div', { class: 'param' },
+      h('div', { class: 'param-main' }, h('span', {}, `${n} =`), slider, value, play, gear), cfg, err));
+    paramEls.set(n, { slider, value, play });
+    syncParamEl(n);
   }
 }
 
@@ -1187,17 +1502,45 @@ function renderFields() {
   });
 }
 
-function loadPreset(index) {
-  const p = PRESETS[state.mode][index];
-  state.exprs = [...p.exprs];
-  state.ranges = p.ranges.map((r) => [...r]);
-  state.params = { ...(p.params || {}) };
+// 示例里的滑块设置写成 [最小值, 最大值, 步长, 单程秒数（可省略）]
+const presetSliders = (sl = {}) => Object.fromEntries(Object.entries(sl).map(
+  ([n, [min, max, step, period = SLIDER_DEFAULT.period]]) => [n, { min, max, step, period }]));
+
+function loadState({ exprs, ranges, params = {}, sliders = {} }) {
+  stopPlay();
+  state.exprs = [...exprs];
+  state.ranges = ranges.map((r) => [...r]);
+  state.params = { ...params };
+  state.sliders = { ...sliders };
   paramNames = '\u0000';
   renderFields();
+  syncPresetSelect();
   update({ resetCamera: true, animate: true });
 }
 
-function setMode(mode) {
+function loadPreset(index) {
+  const p = PRESETS[state.mode][index];
+  loadState({ exprs: p.exprs, ranges: p.ranges, params: p.params, sliders: presetSliders(p.sliders) });
+}
+
+// “示例”下拉框显示当前公式对应的示例；公式或区间改过了就显示“自定义”
+function syncPresetSelect() {
+  if (state.mode === 'multi') return;
+  const sel = $('#preset');
+  const i = PRESETS[state.mode].findIndex((p) => p.exprs.every((e, k) => e === state.exprs[k])
+    && p.ranges.every((r, k) => r[0] === state.ranges[k][0] && r[1] === state.ranges[k][1]));
+  sel.querySelector('option[value="custom"]').hidden = i >= 0;
+  sel.value = i >= 0 ? String(i) : 'custom';
+}
+
+const COLOR_OPTIONS = {
+  surface: [['height', '按高度'], ['K', '按高斯曲率 K'], ['H', '按平均曲率 H']],
+  curve: [['plain', '单色'], ['curvature', '按曲率大小']],
+};
+
+// preset：要显示的公式、区间、参数（从链接还原时用）；不传就显示该类型的第一个示例
+function setMode(mode, preset = null) {
+  stopPlay();
   state.mode = mode;
   document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
   $('#app').classList.toggle('multi', mode === 'multi');
@@ -1205,26 +1548,30 @@ function setMode(mode) {
     clearTimeout(timer);
     $('#uniform').checked = state.uniform.multi ?? true;
     state.params = state.multi.params;
+    state.sliders = state.multi.sliders;
     paramNames = '\u0000';
     viewer.setHover(null);
     updateMulti({ resetCamera: true, animate: true });
     return;
   }
   const sel = $('#preset');
-  sel.replaceChildren(...PRESETS[mode].map((p, i) => h('option', { value: String(i) }, p.name)));
+  sel.replaceChildren(...PRESETS[mode].map((p, i) => h('option', { value: String(i) }, p.name)),
+    h('option', { value: 'custom', disabled: true }, '自定义'));
   const isSurface = isSurfaceMode(mode);
   const cs = $('#color');
-  cs.replaceChildren(...(isSurface
-    ? [['height', '按高度'], ['K', '按高斯曲率 K'], ['H', '按平均曲率 H']]
-    : [['plain', '单色'], ['curvature', '按曲率大小']]
-  ).map(([v, t]) => h('option', { value: v }, t)));
+  cs.replaceChildren(...COLOR_OPTIONS[isSurface ? 'surface' : 'curve'].map(([v, t]) => h('option', { value: v }, t)));
   cs.value = isSurface ? state.color.surface : state.color.curve;
   $('#uniform').checked = state.uniform[mode] ?? MODES[mode].uniform;
-  loadPreset(0);
+  if (preset) loadState(preset); else loadPreset(0);
 }
 
-function init() {
-  viewer = new Viewer($('#view'), { onPick });
+const toggleEls = {}; // 开关名 → 复选框；showCoords 也在里面
+function syncToggles() {
+  for (const [k, el] of Object.entries(toggleEls)) el.checked = k === 'showCoords' ? state.showCoords : state.toggles[k];
+}
+
+async function init() {
+  viewer = new Viewer($('#view'), { onPick, onView: scheduleSave });
 
   const modes = $('#modes');
   let group = '';
@@ -1241,11 +1588,11 @@ function init() {
 
   const toggles = $('#toggles');
   for (const t of TOGGLES) {
-    toggles.append(h('label', { class: 'check' },
-      h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.toggles[t.key] = e.target.checked; update(); } }), t.label));
+    toggleEls[t.key] = h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.toggles[t.key] = e.target.checked; update(); } });
+    toggles.append(h('label', { class: 'check' }, toggleEls[t.key], t.label));
   }
-  toggles.append(h('label', { class: 'check' },
-    h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.showCoords = e.target.checked; update(); } }), '标注里显示坐标'));
+  toggleEls.showCoords = h('input', { type: 'checkbox', checked: true, onchange: (e) => { state.showCoords = e.target.checked; update(); } });
+  toggles.append(h('label', { class: 'check' }, toggleEls.showCoords, '标注里显示坐标'));
 
   $('#color').addEventListener('change', (e) => {
     const isSurface = isSurfaceMode(state.mode);
@@ -1256,7 +1603,9 @@ function init() {
   $('#animate').addEventListener('change', (e) => { state.animate = e.target.checked; if (state.animate) viewer.play(); });
   $('#replay').addEventListener('click', () => viewer.play());
   $('#uniform').addEventListener('change', (e) => { state.uniform[state.mode] = e.target.checked; update({ resetCamera: true }); });
-  $('#reset').addEventListener('click', () => viewer.resetCamera());
+  $('#reset').addEventListener('click', () => { viewer.resetCamera(); scheduleSave(); });
+  $('#copy-link').addEventListener('click', copyLink);
+  initExport();
   $('#fullscreen').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else $('#stage').requestFullscreen();
@@ -1278,7 +1627,9 @@ function init() {
     renderMultiList();
   });
 
-  setMode('fx');
+  // 在同一个标签页里打开了另一个分享链接（只有 # 后面变了，页面不会重新加载）
+  window.addEventListener('hashchange', () => { if (location.hash !== savedHash) restoreFromHash(); });
+  if (!(await restoreFromHash())) setMode('fx');
 }
 
 init();
