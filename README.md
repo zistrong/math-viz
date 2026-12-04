@@ -163,6 +163,9 @@ src/
   tex.js        TeX 公式 → 语法树 → 可求值的函数
   analysis.js   导数、曲率、极值、拐点、零点、曲面临界点
   implicit.js   隐式曲线（marching squares）和隐式曲面（marching cubes）
+  compute.js    重计算：隐式曲线/曲面、参数曲面的几何与曲率（可在 Worker 里跑）
+  compute.worker.js  重计算 Worker 入口
+  heavy.js      主线程的 Worker 客户端（合并请求，只保留最新参数）
   conic.js      圆锥曲线识别（焦点、准线、渐近线等）和 y=f(x) 的渐近线
   multi.js      “连续输入方程”：方程分类、直线、柱面
   scene.js      three.js 渲染：坐标轴、曲线、曲面、标注、悬停、高分辨率截图
@@ -179,12 +182,15 @@ tests/
   multi.test.js     连续输入方程
   share.test.js     网址编码、滑块
   intersect.test.js 曲线交点
+  compute.test.js    Worker 里的网格、曲率与临界点
   derive.test.js    导函数、原函数
 public/
   mathlive-fonts/   公式编辑框用的字体
 ```
 
 用到的库：[three.js](https://threejs.org/)（渲染）、[MathLive](https://mathlive.io/)（公式编辑框）、[Vite](https://vite.dev/)（开发和打包）、[Vitest](https://vitest.dev/)（测试）。
+
+隐式曲线、隐式曲面和参数曲面的重计算放在 Web Worker 里，主线程只做着色、装配和渲染；拖动参数滑块时，中间状态只保留最新一份，不会排队越算越落后。
 
 ### 添加示例
 

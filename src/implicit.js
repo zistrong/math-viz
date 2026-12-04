@@ -43,7 +43,7 @@ export function implicitFrame(F, x, y, hx, hy) {
 }
 
 // 把点沿梯度方向拉回到曲线上
-function project(F, x, y, hx, hy) {
+export function project(F, x, y, hx, hy) {
   for (let it = 0; it < 4; it++) {
     const c = F(x, y);
     const Fx = (F(x + hx, y) - F(x - hx, y)) / (2 * hx);

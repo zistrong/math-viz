@@ -2,8 +2,8 @@ import './style.css';
 import 'mathlive';
 import { MathfieldElement } from 'mathlive';
 import { compileTex, compileEquation, evalConstant } from './tex.js';
-import { analyzePlane, analyzeSpace, criticalPoints, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
-import { analyzeImplicit, implicitSurfaceFrame, projectToSurface, polygonize } from './implicit.js';
+import { analyzePlane, analyzeSpace, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
+import { implicitFrame, implicitSurfaceFrame, project, projectToSurface } from './implicit.js';
 import { detectConic, findAsymptotes } from './conic.js';
 import { Viewer, ramp, themeCss } from './scene.js';
 import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './multi.js';
@@ -11,6 +11,7 @@ import { pack, unpack, encodeShare, decodeShare } from './share.js';
 import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance } from './sliders.js';
 import { snapshot } from './snapshot.js';
 import { intersectCurves } from './intersect.js';
+import { runCompute } from './heavy.js';
 import { derivativeCurve, integralCurve } from './derive.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
@@ -704,7 +705,7 @@ function buildSpace(fns, [[t0, t1]], P) {
   };
 }
 
-function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
+async function buildSurface(mode, fns, exprs, [[u0, u1], [v0, v1]], P) {
   const S = mode === 'zxy'
     ? (u, v) => [u, v, fns[0](u, v, P)]
     : (u, v) => [fns[0](u, v, P), fns[1](u, v, P), fns[2](u, v, P)];
@@ -713,18 +714,10 @@ function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
   const hu = (u1 - u0) * 1e-3;
   const hv = (v1 - v0) * 1e-3;
   const count = (nu + 1) * (nv + 1);
-  const pts = new Float64Array(count * 3);
-  const Kv = new Float64Array(count);
-  const Hv = new Float64Array(count);
-  const Zv = new Float64Array(count);
-  for (let j = 0; j <= nv; j++) {
-    for (let i = 0; i <= nu; i++) {
-      const q = j * (nu + 1) + i;
-      const f = surfaceFrame(S, u0 + ((u1 - u0) * i) / nu, v0 + ((v1 - v0) * j) / nv, hu, hv);
-      pts.set(f.p, 3 * q);
-      Kv[q] = f.K; Hv[q] = f.H; Zv[q] = f.p[2];
-    }
-  }
+  // 网格点和曲率在 Worker 里算；这里只负责范围、着色、特征点和悬停读数
+  const { pts, K: Kv, H: Hv, Z: Zv, criticals } = await runCompute('surface', {
+    mode, exprs, ranges: [[u0, u1], [v0, v1]], params: P, nu, nv,
+  });
   const comp = (k) => { const a = new Float64Array(count); for (let i = 0; i < count; i++) a[i] = pts[3 * i + k]; return a; };
   const rz = robustRange(Zv);
   let b;
@@ -754,8 +747,7 @@ function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
   const features = [];
   let note = '';
   if (mode === 'zxy') {
-    const f2 = (x, y) => fns[0](x, y, P);
-    for (const c of criticalPoints(f2, u0, u1, v0, v1)) features.push({ type: c.type, p: [c.x, c.y, c.z], uv: [c.x, c.y] });
+    for (const c of criticals) features.push({ type: c.type, p: [c.x, c.y, c.z], uv: [c.x, c.y] });
     let allFinite = true;
     let iMax = 0;
     let iMin = 0;
@@ -819,18 +811,23 @@ function buildSurface(mode, fns, [[u0, u1], [v0, v1]], P) {
   };
 }
 
-function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
+async function buildImplicit2(fns, exprs, [[x0, x1], [y0, y1]], P) {
   const F = (x, y) => fns[0](x, y, P);
-  const A = analyzeImplicit(F, x0, x1, y0, y1);
+  const hx = (x1 - x0) * 1e-3;
+  const hy = (y1 - y0) * 1e-3;
+  // 折线追踪和特征点在 Worker 里算；悬停用的 project/frame 留在主线程，按需调用
+  const A = await runCompute('implicit2', {
+    expr: exprs[0], ranges: [[x0, x1], [y0, y1]], params: P,
+  });
   // 把各条折线接成一个数组，折线之间用 broken 断开
-  const total = A.lines.reduce((s, l) => s + l.X.length, 0);
+  const total = A.lines.reduce((s, l) => s + l.x.length, 0);
   const pts = new Float64Array(total * 3);
   const K = new Float64Array(total);
   const broken = new Uint8Array(Math.max(0, total - 1));
   let o = 0;
   for (const l of A.lines) {
-    for (let i = 0; i < l.X.length; i++) { pts[3 * (o + i)] = l.X[i]; pts[3 * (o + i) + 1] = l.Y[i]; K[o + i] = l.K[i]; }
-    o += l.X.length;
+    for (let i = 0; i < l.x.length; i++) { pts[3 * (o + i)] = l.x[i]; pts[3 * (o + i) + 1] = l.y[i]; K[o + i] = l.k[i]; }
+    o += l.x.length;
     if (o < total) broken[o - 1] = 1;
   }
   const { colors, legend } = buildCurveColors(K, state.color.curve);
@@ -841,8 +838,8 @@ function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
   const allFeatures = [...A.features, ...geo.features];
 
   const detail = ([px, py]) => {
-    const [x, y] = A.project(px, py);
-    const f = A.frame(x, y);
+    const [x, y] = project(F, px, py, hx, hy);
+    const f = implicitFrame(F, x, y, hx, hy);
     if (!Number.isFinite(f.gn) || !(f.gn > 0)) return null;
     const k = Math.abs(f.k);
     const rows = [['x', fmt(x)], ['y', fmt(y)],
@@ -887,21 +884,16 @@ function buildImplicit2(fns, [[x0, x1], [y0, y1]], P) {
   };
 }
 
-function buildImplicit3(fns, ranges, P) {
+async function buildImplicit3(fns, exprs, ranges, P) {
   const F = (x, y, z) => fns[0](x, y, z, P);
   const min = ranges.map((r) => r[0]);
   const max = ranges.map((r) => r[1]);
   const hh = ranges.map((r) => (r[1] - r[0]) * 1e-3);
-  const { positions, index } = polygonize(F, min, max);
+  // 56³ 的网格和逐点曲率在 Worker 里算，主线程只装配颜色和模型
+  const { positions, index, normals, K: Kv, H: Hv } = await runCompute('implicit3', {
+    expr: exprs[0], ranges, params: P,
+  });
   const n = positions.length / 3;
-  const normals = new Float64Array(n * 3);
-  const Kv = new Float64Array(n);
-  const Hv = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const f = implicitSurfaceFrame(F, [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]], hh);
-    normals.set(f.grad.every(Number.isFinite) ? f.grad : [0, 0, 1], 3 * i);
-    Kv[i] = f.K; Hv[i] = f.H;
-  }
   const colors = new Float32Array(n * 3);
   let legend;
   const cm = state.color.surface;
@@ -949,9 +941,15 @@ function buildImplicit3(fns, ranges, P) {
 
 // ---------- 更新流程 ----------
 
+let buildSeq = 0;
+
 // only：只给这几条曲线（tag）播放绘制动画
-function update({ resetCamera = false, animate = false, only = null } = {}) {
-  if (state.mode === 'multi') return updateMulti({ resetCamera });
+async function update({ resetCamera = false, animate = false, only = null } = {}) {
+  if (state.mode === 'multi') {
+    buildSeq++; // 作废还在算的单图任务，避免旧结果盖掉多方程视图
+    return updateMulti({ resetCamera });
+  }
+  const seq = ++buildSeq;
   scheduleSave();
   const mode = MODES[state.mode];
   let failed = false;
@@ -995,20 +993,29 @@ function update({ resetCamera = false, animate = false, only = null } = {}) {
   for (const n of names) P[n] = state.params[n];
 
   // 4. 建模并显示
+  const modeKey = state.mode;
+  const texs = [...state.exprs];
   const fns = compiled.map((c) => c.fn);
   let built;
-  if (state.mode === 'imp2') built = buildImplicit2(fns, ranges, P);
-  else if (state.mode === 'imp3') built = buildImplicit3(fns, ranges, P);
-  else if (mode.dims === 2) built = buildPlane(state.mode, fns, ranges, P);
-  else if (state.mode === 'param3') built = buildSpace(fns, ranges, P);
-  else built = buildSurface(state.mode, fns, ranges, P);
+  try {
+    if (modeKey === 'imp2') built = await buildImplicit2(fns, texs, ranges, P);
+    else if (modeKey === 'imp3') built = await buildImplicit3(fns, texs, ranges, P);
+    else if (mode.dims === 2) built = buildPlane(modeKey, fns, ranges, P);
+    else if (modeKey === 'param3') built = buildSpace(fns, ranges, P);
+    else built = await buildSurface(modeKey, fns, texs, ranges, P);
+  } catch (e) {
+    if (seq === buildSeq) toast(`计算失败：${e.message}`);
+    return;
+  }
+  // 等待 Worker 期间如果参数又变了，这一次的结果直接丢掉
+  if (seq !== buildSeq) return;
 
-  built.model.uniform = state.uniform[state.mode] ?? mode.uniform;
+  built.model.uniform = state.uniform[modeKey] ?? mode.uniform;
   built.model.showCoords = state.showCoords;
   current = built;
   pinned = false;
-  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== state.mode, animate: animate && state.animate, only });
-  lastGood = state.mode;
+  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== modeKey, animate: animate && state.animate, only });
+  lastGood = modeKey;
   renderLegend(built.legend);
   renderFeatureList(built);
   renderGeometry(built.geometry);
