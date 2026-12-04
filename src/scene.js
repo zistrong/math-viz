@@ -64,11 +64,13 @@ const CURVE_W = 3.6; // 曲线线宽（像素）
 const DOT_R = CURVE_W; // 圆点直径是曲线线宽的 2 倍；带 screen 标记的物体，几何尺寸以像素为单位
 
 export class Viewer {
-  constructor(el, { onPick }) {
+  // onView：用户转动、缩放、平移视角后调用（用来把视角写进网址）
+  constructor(el, { onPick, onView = () => {} }) {
     this.el = el;
     this.onPick = onPick;
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    // alpha：导出透明背景的图片时要用
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setClearColor(theme.bg);
     this.renderer.localClippingEnabled = true;
@@ -85,7 +87,10 @@ export class Viewer {
     this.controls.dampingFactor = 0.12;
     this.controls.minDistance = 1;
     this.controls.maxDistance = 150;
-    this.controls.addEventListener('change', () => { this.dirty = true; });
+    this.controls.addEventListener('change', () => { this.dirty = true; if (this.userMoved) onView(); });
+    // 用户动过视角后，分享链接里才记下视角；否则打开链接时按对方的窗口大小重新取景
+    this.userMoved = false;
+    this.controls.addEventListener('start', () => { this.userMoved = true; });
     this.featLabels = [];
     this.dirty = false;
     this.frame = 0;
@@ -757,6 +762,48 @@ export class Viewer {
     }
     this.camera.up.set(0, 1, 0);
     this.controls.update();
+    this.userMoved = false;
+  }
+
+  // 当前视角：相机位置和观察中心（场景坐标）；用户没动过视角时返回 null
+  getView() {
+    if (!this.userMoved) return null;
+    const c = this.camera.position;
+    const t = this.controls.target;
+    return [c.x, c.y, c.z, t.x, t.y, t.z];
+  }
+
+  setView(v) {
+    this.camera.position.set(v[0], v[1], v[2]);
+    this.controls.target.set(v[3], v[4], v[5]);
+    this.camera.up.set(0, 1, 0);
+    this.controls.update();
+    this.userMoved = true;
+    this.dirty = true;
+  }
+
+  // 按 scale 倍的分辨率重新画一帧，返回画好的 2D 画布（只有 WebGL 部分，不含 HTML 标注）
+  capture(scale, transparent) {
+    const r = this.renderer;
+    const w = this.el.clientWidth || 1;
+    const h = this.el.clientHeight || 1;
+    const old = r.getPixelRatio();
+    if (this.anim) this.finishAnim();
+    r.setPixelRatio(scale);
+    if (transparent) r.setClearColor(theme.bg, 0);
+    try {
+      this.fitScreen();
+      r.render(this.scene, this.camera);
+      const out = document.createElement('canvas');
+      out.width = r.domElement.width;
+      out.height = r.domElement.height;
+      out.getContext('2d').drawImage(r.domElement, 0, 0);
+      return out;
+    } finally {
+      r.setClearColor(theme.bg, 1);
+      r.setPixelRatio(old);
+      r.render(this.scene, this.camera);
+    }
   }
 
   // ---- 悬停 ----

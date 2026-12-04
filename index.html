@@ -87,7 +87,26 @@
           <button type="button" id="reset">重置视角</button>
           <button type="button" id="fullscreen">全屏</button>
           <button type="button" id="theme">深色模式</button>
+          <button type="button" id="copy-link" title="把当前的图形、参数和视角做成链接，刷新或分享后原样打开">复制链接</button>
+          <button type="button" id="export" aria-haspopup="true" aria-expanded="false" aria-controls="export-menu">导出图片</button>
         </div>
+        <div id="export-menu" role="group" aria-label="导出图片" hidden>
+          <label class="row">
+            <span class="row-label">清晰度</span>
+            <select id="export-scale">
+              <option value="1">1×（和屏幕一样）</option>
+              <option value="2" selected>2×（适合讲义、幻灯片）</option>
+              <option value="3">3×（适合打印）</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" id="export-transparent" />透明背景</label>
+          <div class="export-actions">
+            <button type="button" id="export-download">下载 PNG</button>
+            <button type="button" id="export-copy">复制到剪贴板</button>
+          </div>
+          <p class="muted small">图片里包括图形、坐标轴和图上的标注，不包括左下角的读数。</p>
+        </div>
+        <div id="toast" role="status" aria-live="polite" hidden></div>
         <div id="readout"></div>
         <div id="legend" hidden></div>
         <div id="hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
