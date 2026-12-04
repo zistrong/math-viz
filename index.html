@@ -67,6 +67,19 @@
         <section>
           <h2>显示</h2>
           <div id="toggles" class="single-only"></div>
+          <div id="derive" class="single-only" hidden>
+            <div class="derive-row">
+              <span class="row-label">同时画</span>
+              <label class="check"><input type="checkbox" id="derive-d1" />f′(x)</label>
+              <label class="check"><input type="checkbox" id="derive-d2" />f″(x)</label>
+              <label class="check"><input type="checkbox" id="derive-int" />原函数 F(x)</label>
+            </div>
+            <div class="derive-a" id="derive-a-row" hidden>
+              <span>F(x) = ∫<sub>a</sub><sup>x</sup> f(t) dt，下限 a =</span>
+              <input type="text" id="derive-a" spellcheck="false" placeholder="左端点" aria-label="积分下限 a" />
+            </div>
+            <div class="err" id="derive-err"></div>
+          </div>
           <label class="row single-only">
             <span class="row-label">着色</span>
             <select id="color"></select>
