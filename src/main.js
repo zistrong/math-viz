@@ -10,6 +10,7 @@ import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './mult
 import { pack, unpack, encodeShare, decodeShare } from './share.js';
 import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance } from './sliders.js';
 import { snapshot } from './snapshot.js';
+import { intersectCurves } from './intersect.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
 MathfieldElement.soundsDirectory = null;
@@ -368,7 +369,7 @@ const state = {
   animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   uniform: {}, // 每种类型各自记住
   // “连续输入方程”菜单：已提交的方程、共用的坐标范围、参数值
-  multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, sliders: {}, showLabels: true },
+  multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, sliders: {}, showLabels: true, showIntersections: true },
 };
 
 const MULTI_COLORS = ['#1d5fd1', '#e8590c', '#2f9e44', '#c2255c', '#7048e8', '#0c8599', '#a0721a', '#5b6573'];
@@ -899,7 +900,10 @@ function currentShare() {
     camera: viewer.getView(),
   };
   if (multi) {
-    Object.assign(s, { equations: state.multi.items.map((it) => it.tex), ranges: state.multi.ranges, showLabels: state.multi.showLabels });
+    Object.assign(s, {
+      equations: state.multi.items.map((it) => it.tex), ranges: state.multi.ranges,
+      showLabels: state.multi.showLabels, showIntersections: state.multi.showIntersections,
+    });
   } else {
     Object.assign(s, {
       exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords,
@@ -947,6 +951,8 @@ function applyShare(s) {
     M.sliders = s.sliders;
     M.showLabels = s.showLabels;
     $('#multi-labels').checked = s.showLabels;
+    M.showIntersections = s.showIntersections;
+    $('#multi-cross').checked = s.showIntersections;
     M.items = [];
     const bad = [];
     for (const tex of s.equations) {
@@ -1053,17 +1059,81 @@ function updateMulti({ resetCamera = false, animate = false, only = null } = {})
     return { color: it.color, tag: it.id, label: M.showLabels ? labelOf(it) : null, labelAt: LABEL_AT[i % LABEL_AT.length], ...it.cache.geom };
   });
 
+  const cross = dims === 2 && M.showIntersections ? multiIntersections(ranges) : [];
+  renderIntersections(cross, dims);
+  const size = sizeOf(ranges);
+  const markers = cross.flatMap((c) => c.points.map((q) => ({
+    p: [q.p[0], q.p[1], 0], name: q.tangent ? '交点（相切）' : '交点', color: CROSS_COLOR, priority: 0, coord: coord(q.p, 2, size),
+  })));
+
   current = null;
   pinned = false;
   viewer.show({
     dims, axisNames: ['x', 'y', dims === 3 ? 'z' : ''],
     bounds: { min: [0, 1, 2].map((k) => (k < dims ? ranges[k][0] : 0)), max: [0, 1, 2].map((k) => (k < dims ? ranges[k][1] : 0)) },
-    layers, markers: [],
+    layers, markers,
     uniform: state.uniform.multi ?? true, showCoords: state.showCoords,
   }, { resetCamera: resetCamera || lastGood !== 'multi', animate: animate && state.animate, only });
   lastGood = 'multi';
   renderLegend(null);
   return true;
+}
+
+// ---- 交点（只对平面曲线） ----
+
+const CROSS_COLOR = '#3b4654';
+const crossCache = new Map(); // "idA|idB" → { key, res }；两条曲线都没重算时直接用上次的结果
+
+// 两两求交点。返回 [{ a, b, points, coincident, truncated }]，a、b 是两个方程
+function multiIntersections(ranges) {
+  const items = state.multi.items;
+  const out = [];
+  const live = new Set();
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = items[i];
+      const b = items[j];
+      const id = `${a.id}|${b.id}`;
+      const key = `${a.cache.key}|${b.cache.key}`;
+      live.add(id);
+      let hit = crossCache.get(id);
+      if (!hit || hit.key !== key) {
+        const curve = (it) => ({ F: (x, y) => it.F(x, y, 0, state.params), ...it.cache.geom.curve });
+        hit = { key, res: intersectCurves(curve(a), curve(b), ranges) };
+        crossCache.set(id, hit);
+      }
+      out.push({ a, b, ...hit.res });
+    }
+  }
+  for (const id of crossCache.keys()) if (!live.has(id)) crossCache.delete(id);
+  return out;
+}
+
+function renderIntersections(cross, dims) {
+  const M = state.multi;
+  const box = $('#multi-cross-list');
+  box.replaceChildren();
+  if (!M.showIntersections) return;
+  const note = (t) => box.append(h('p', { class: 'muted small' }, t));
+  if (dims === 3) { note('图里有曲面时是三维图形，暂不计算交点和交线。'); return; }
+  if (M.items.length < 2) { note('至少要有两个方程才有交点。'); return; }
+  const dots = (c) => [h('i', { style: `background:${themeCss(c.a.color)}` }), h('i', { style: `background:${themeCss(c.b.color)}` })];
+  const list = h('ul', { class: 'cross-list' });
+  let any = false;
+  for (const c of cross) {
+    if (c.coincident) {
+      list.append(h('li', { class: 'cross-note' }, ...dots(c), h('span', {}, '两条曲线（部分）重合，不标交点')));
+      any = true;
+      continue;
+    }
+    for (const q of c.points) {
+      list.append(h('li', {}, ...dots(c), h('span', {}, `(${fmt(q.p[0], 5)}, ${fmt(q.p[1], 5)})`), h('em', {}, q.tangent ? '相切' : '')));
+      any = true;
+    }
+    if (c.truncated) list.append(h('li', { class: 'cross-note' }, ...dots(c), h('span', {}, '交点太多，只列出前 60 个')));
+  }
+  if (any) box.append(list);
+  else note('在当前范围里没有找到交点。');
 }
 
 // 各个方程的标注沿图形错开放
@@ -1151,6 +1221,7 @@ function initMulti() {
   $('#multi-submit').addEventListener('click', submitMulti);
   $('#multi-clear').addEventListener('click', () => removeMulti(state.multi.items));
   $('#multi-labels').addEventListener('change', (e) => { state.multi.showLabels = e.target.checked; updateMulti(); });
+  $('#multi-cross').addEventListener('change', (e) => { state.multi.showIntersections = e.target.checked; updateMulti(); });
 
   const rbox = $('#multi-ranges');
   ['x', 'y', 'z'].forEach((name, i) => {
