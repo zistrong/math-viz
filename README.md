@@ -23,6 +23,12 @@ npm run build    # 生成 dist/，可以放到任意静态服务器上
 npm run preview  # 本地预览 dist/
 ```
 
+## 测试与发布
+
+每次 PR 和合并到 `main` 都会跑 GitHub Actions：先 `npm test`，通过后再 `npm run build`，测试不通过不能合并。
+
+合并到 `main` 后，Release 工作流会读取 `package.json` 的版本号，自动创建 `vX.Y.Z` 标签，把 `dist/` 打包成 zip 并发布 Release；同名 Release 已存在时跳过。也可以手动推送 `v*` 标签触发同样的流程。
+
 ## 支持的图形
 
 | 类型 | 输入形式 | 例子 | 标注的特征 |
