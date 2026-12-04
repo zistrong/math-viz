@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 自动打标签并发布
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 合并到 main 时按 package.json 的版本号得到 vX.Y.Z；手动推 tag 时直接用该 tag。
+      # 已有同名 Release 就跳过，避免重复发布。
+      - name: 读取版本并检查是否已发布
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(node -p "require('./package.json').version")"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=1" >> "$GITHUB_OUTPUT"
+            echo "$tag 的 Release 已存在，跳过。"
+          else
+            echo "exists=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.meta.outputs.exists == '0'
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        if: steps.meta.outputs.exists == '0'
+        run: npm ci
+
+      - name: 测试
+        if: steps.meta.outputs.exists == '0'
+        run: npm test
+
+      - name: 构建
+        if: steps.meta.outputs.exists == '0'
+        run: npm run build
+
+      - name: 打包 dist
+        if: steps.meta.outputs.exists == '0'
+        run: |
+          cd dist
+          zip -q -r "../math-viz-${{ steps.meta.outputs.tag }}.zip" .
+          cd ..
+          ls -lh "math-viz-${{ steps.meta.outputs.tag }}.zip"
+
+      # tag 不存在时 gh release create --target 会一并创建 tag
+      - name: 创建 tag 和 Release
+        if: steps.meta.outputs.exists == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.meta.outputs.tag }}" \
+            "math-viz-${{ steps.meta.outputs.tag }}.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "${{ steps.meta.outputs.tag }}" \
+            --generate-notes
