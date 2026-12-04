@@ -196,6 +196,32 @@ function looksLikeExtremum(f, t, dt) {
 }
 
 // 平面曲线分析。kind: 'fx'（y=f(x)，此时 r(t)=[t,f(t)]）或 'param'
+// y = f(x) 在采样点 T 上（值 Y）哪些线段要断开：端点无定义，或中点明显不在两端之间（跨过了间断点），
+// 或两侧都朝一个方向走、中间这一段却反向大跳（跨过极点，如 tan x、1/x）。f 用来算中点的值。
+export function fxBreaks(T, Y, f) {
+  const N = T.length - 1;
+  const broken = new Uint8Array(Math.max(0, N));
+  const yScale = maxAbs(Y);
+  for (let i = 0; i < N; i++) {
+    const a = Y[i];
+    const b = Y[i + 1];
+    if (!Number.isFinite(T[i]) || !Number.isFinite(a) || !Number.isFinite(T[i + 1]) || !Number.isFinite(b)) { broken[i] = 1; continue; }
+    const m = f((T[i] + T[i + 1]) / 2);
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    const pad = 0.5 * (hi - lo) + 1e-6 * (1 + Math.min(yScale, 1e6));
+    let jump = !Number.isFinite(m) || m < lo - pad || m > hi + pad;
+    if (!jump && i > 0 && i < N - 1) {
+      const dl = Y[i] - Y[i - 1];
+      const dr = Y[i + 2] - Y[i + 1];
+      const dm = b - a;
+      if (dl * dr > 0 && dm * dl < 0 && Math.abs(dm) > Math.abs(dl) && Math.abs(dm) > Math.abs(dr)) jump = true;
+    }
+    if (jump) broken[i] = 1;
+  }
+  return broken;
+}
+
 export function analyzePlane(r, t0, t1, { kind = 'param', N = 1600 } = {}) {
   const span = t1 - t0;
   const dt = span / N;
@@ -214,31 +240,17 @@ export function analyzePlane(r, t0, t1, { kind = 'param', N = 1600 } = {}) {
     K[i] = f.k; KA[i] = Math.abs(f.k); G[i] = f.g; S[i] = f.speed;
   }
 
-  // 断开的线段：端点无定义，或（对 y=f(x)）中点明显不在两端之间，说明跨过了间断点
-  const broken = new Uint8Array(N);
+  // 断开的线段：端点无定义，或（对 y=f(x)）跨过了间断点
   const yScale = maxAbs(Y);
-  let discontinuous = false;
-  for (let i = 0; i < N; i++) {
-    const ok = Number.isFinite(X[i]) && Number.isFinite(Y[i]) && Number.isFinite(X[i + 1]) && Number.isFinite(Y[i + 1]);
-    if (!ok) { broken[i] = 1; discontinuous = true; continue; }
-    if (kind === 'fx') {
-      const a = Y[i];
-      const b = Y[i + 1];
-      const m = r((T[i] + T[i + 1]) / 2)[1];
-      const lo = Math.min(a, b);
-      const hi = Math.max(a, b);
-      const pad = 0.5 * (hi - lo) + 1e-6 * (1 + Math.min(yScale, 1e6));
-      let jump = !Number.isFinite(m) || m < lo - pad || m > hi + pad;
-      // 两侧都朝一个方向走、中间这一段却反向大跳，是跨过极点（如 tan x、1/x）
-      if (!jump && i > 0 && i < N - 1) {
-        const dl = Y[i] - Y[i - 1];
-        const dr = Y[i + 2] - Y[i + 1];
-        const dm = b - a;
-        if (dl * dr > 0 && dm * dl < 0 && Math.abs(dm) > Math.abs(dl) && Math.abs(dm) > Math.abs(dr)) jump = true;
-      }
-      if (jump) { broken[i] = 1; discontinuous = true; }
+  let broken;
+  if (kind === 'fx') broken = fxBreaks(T, Y, (t) => r(t)[1]);
+  else {
+    broken = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      if (!(Number.isFinite(X[i]) && Number.isFinite(Y[i]) && Number.isFinite(X[i + 1]) && Number.isFinite(Y[i + 1]))) broken[i] = 1;
     }
   }
+  const discontinuous = broken.some((b) => b === 1);
 
   let diag = 0;
   {

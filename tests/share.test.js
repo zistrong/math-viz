@@ -11,6 +11,7 @@ describe('pack / unpack', () => {
       mode: 'fx', exprs: ['a\\sin\\left(bx\\right)'], ranges: [['-2pi', '2pi']],
       params: { a: 1.5, b: 2 }, sliders: { a: { min: '0', max: '3', step: '0.1', period: 8 } },
       toggles: { ...ALL_ON, zero: false }, showCoords: false, color: 'curvature', uniform: true,
+      derive: { d1: true, d2: false, int: true, a: '-pi' },
       camera: [0, 0, 12.345678, 0, 0, 0],
     };
     const back = unpack(JSON.parse(JSON.stringify(pack(s))), LAYOUT);
@@ -25,6 +26,7 @@ describe('pack / unpack', () => {
   it('默认值不写进网址', () => {
     const o = pack({ mode: 'fx', exprs: ['x'], ranges: [['0', '1']], params: {}, sliders: {}, toggles: ALL_ON, showCoords: true });
     expect(Object.keys(o).sort()).toEqual(['e', 'm', 'r']);
+    expect(Object.keys(pack({ mode: 'fx', exprs: ['x'], ranges: [['0', '1']], derive: { d1: false, d2: false, int: false, a: '' } })).sort()).toEqual(['e', 'm', 'r']);
   });
 
   it('主要部分不合法时返回 null', () => {

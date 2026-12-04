@@ -6,6 +6,7 @@ const MAX_TEXT = 2000;
 const MAX_ITEMS = 60;
 const NAME_RE = /^[A-Za-z][A-Za-z0-9]{0,15}$/;
 export const TOGGLE_KEYS = ['extrema', 'inflection', 'zero', 'curvature', 'conic', 'asymptote'];
+export const DERIVE_KEYS = ['d1', 'd2', 'int'];
 
 const isText = (v) => typeof v === 'string' && v.length <= MAX_TEXT;
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -24,6 +25,9 @@ export function pack(s) {
     if (off.length) o.t = off;
     if (s.showCoords === false) o.c = 0;
     if (s.color) o.k = s.color;
+    const d = DERIVE_KEYS.filter((k) => s.derive && s.derive[k]);
+    if (d.length) o.d = d;
+    if (s.derive && s.derive.a) o.da = s.derive.a;
   }
   if (s.params && Object.keys(s.params).length) o.p = s.params;
   const sl = Object.entries(s.sliders || {});
@@ -56,6 +60,8 @@ export function unpack(o, layout) {
     s.toggles = Object.fromEntries(TOGGLE_KEYS.map((k) => [k, !off.includes(k)]));
     s.showCoords = o.c !== 0;
     if (isText(o.k)) s.color = o.k;
+    const d = Array.isArray(o.d) ? o.d : [];
+    s.derive = { ...Object.fromEntries(DERIVE_KEYS.map((k) => [k, d.includes(k)])), a: isText(o.da) ? o.da : '' };
   }
 
   s.params = {};

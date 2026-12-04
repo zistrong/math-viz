@@ -12,6 +12,7 @@ import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance 
 import { snapshot } from './snapshot.js';
 import { intersectCurves } from './intersect.js';
 import { runCompute } from './heavy.js';
+import { derivativeCurve, integralCurve } from './derive.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
 MathfieldElement.soundsDirectory = null;
@@ -370,6 +371,8 @@ const state = {
   animate: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   uniform: {}, // 每种类型各自记住
   // “连续输入方程”菜单：已提交的方程、共用的坐标范围、参数值
+  // y = f(x) 时同时画的导函数、原函数；a 是原函数 F(x) = ∫ₐˣ f(t)dt 的下限，空着就是区间左端点
+  derive: { d1: false, d2: false, int: false, a: '' },
   multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, sliders: {}, showLabels: true, showIntersections: true },
 };
 
@@ -410,14 +413,105 @@ function markersFrom(features, dims, size) {
     }));
 }
 
+// ---------- 导函数、原函数（只对 y = f(x)） ----------
+
+const MAIN_COLOR = '#1d5fd1';
+const DERIVE = [
+  { key: 'd1', tex: "f'(x)", color: '#e8590c', labelAt: 0.86 },
+  { key: 'd2', tex: "f''(x)", color: '#2f9e44', labelAt: 0.64 },
+  { key: 'int', tex: '', color: '#7048e8', labelAt: 0.4 },
+];
+const GUIDE_FAINT = { opacity: 0.45, width: 1.5 };
+
+// 图上的公式标注（边框用曲线的颜色）；同一个公式只建一次
+const texLabels = new Map();
+function texLabel(tex, color) {
+  let el = texLabels.get(tex);
+  if (!el) {
+    const mf = new MathfieldElement();
+    mf.readOnly = true;
+    mf.value = tex;
+    el = h('div', { class: 'eq-label' }, mf);
+    texLabels.set(tex, el);
+  }
+  el.firstChild.style.borderColor = themeCss(color);
+  return el;
+}
+
+// 要画的导函数、原函数曲线：[{ key, tex, color, labelAt, X, Y, broken, at }]，以及给“特征点”区的说明
+function deriveCurves(f, t0, t1, A) {
+  const D = state.derive;
+  const out = [];
+  let note = '';
+  const errEl = $('#derive-err');
+  errEl.textContent = '';
+  for (const d of DERIVE) {
+    if (!D[d.key]) continue;
+    if (d.key !== 'int') { out.push({ ...d, ...derivativeCurve(f, t0, t1, d.key === 'd1' ? 1 : 2) }); continue; }
+    let a = t0;
+    try {
+      if (D.a.trim()) a = evalConstant(D.a);
+      const F = integralCurve(f, A.T, A.broken, a);
+      const lim = D.a.trim() ? fmtTex(a) : fmtTex(t0);
+      out.push({ ...d, ...F, tex: `F(x)=\\int_{${lim}}^{x}f(t)\\,dt` });
+      if (F.cut) note = '原函数只画在和积分下限连通的那一段上：中间有间断点，跨过它的定积分没有意义。';
+    } catch (e) {
+      errEl.textContent = e.message;
+    }
+  }
+  return { curves: out, note };
+}
+
+// 给几条曲线的公式标注找位置：标注挂在曲线上一点的右上方，挑一个盖住别的曲线和特征点标注最少的点。
+// curves：[{ X, Y, size: [宽, 高] }]（同一组 x 采样；宽、高是占坐标框的比例）；返回每条曲线的标注点 [x, y]。
+function placeLabels(curves, markers, [x0, x1], [y0, y1]) {
+  const boxes = markers.map((m) => [m.p[0] - 0.12 * (x1 - x0), m.p[0] + 0.12 * (x1 - x0), m.p[1], m.p[1] + 0.07 * (y1 - y0)]);
+  const hit = (b, x, y) => x >= b[0] && x <= b[1] && y >= b[2] && y <= b[3];
+  return curves.map((c, ci) => {
+    const n = c.X.length;
+    const W = c.size[0] * (x1 - x0);
+    const H = c.size[1] * (y1 - y0);
+    let best = null;
+    let bestScore = Infinity;
+    for (let s = 0; s < 40; s++) {
+      const i = Math.round((0.06 + (0.8 * s) / 39) * (n - 1));
+      const x = c.X[i];
+      const y = c.Y[i];
+      if (!Number.isFinite(y) || y < y0 || y + H > y1 || x + W > x1) continue;
+      const box = [x, x + W, y, y + H];
+      let score = 0;
+      for (const b of boxes) if (box[0] < b[1] && box[1] > b[0] && box[2] < b[3] && box[3] > b[2]) score += 400;
+      // x 轴的刻度数字在轴下方一条窄带里
+      if (y0 < 0 && y1 > 0 && box[2] < 0.01 * (y1 - y0) && box[3] > -0.06 * (y1 - y0)) score += 200;
+      for (let k = 0; k < curves.length; k++) {
+        const o = curves[k];
+        for (let j = 0; j < n; j += 4) {
+          if (k === ci && Math.abs(j - i) < 0.02 * n) continue; // 自己挂的那一点附近不算
+          if (hit(box, o.X[j], o.Y[j])) score += k === ci ? 1 : 3;
+        }
+      }
+      // 同样好时偏向中间，离边框远一点
+      score += Math.abs(s - 19.5) * 0.05;
+      if (score < bestScore) { bestScore = score; best = [x, y, 0]; }
+    }
+    if (best) boxes.push([best[0], best[0] + W, best[1], best[1] + H]);
+    return best;
+  });
+}
+
+// 数值写成 TeX（负号、科学计数法）
+const fmtTex = (v) => fmt(v).replace('−', '-').replace(/e(-?\d+)$/, '\\times10^{$1}');
+
 function buildPlane(mode, fns, [[t0, t1]], P) {
   let r;
   if (mode === 'fx') r = (t) => [t, fns[0](t, P)];
   else if (mode === 'param2') r = (t) => [fns[0](t, P), fns[1](t, P)];
   else r = (t) => { const rr = fns[0](t, P); return [rr * Math.cos(t), rr * Math.sin(t)]; };
   const A = analyzePlane(r, t0, t1, { kind: mode === 'fx' ? 'fx' : 'param' });
+  const extra = mode === 'fx' ? deriveCurves((x) => fns[0](x, P), t0, t1, A) : { curves: [], note: '' };
 
-  const ry = robustRange(A.Y);
+  // 显示范围要把同时画的导函数、原函数也包括进去
+  const ry = robustRange(extra.curves.length ? [...A.Y, ...extra.curves.flatMap((c) => Array.from(c.Y))] : A.Y);
   let xr;
   let yr = padRange(ry.lo, ry.hi, 0.07);
   if (mode === 'fx') xr = [t0, t1];
@@ -450,6 +544,33 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
   }
   [xr, yr] = expandToInclude([xr, yr], geo.keyPoints);
   const allFeatures = [...A.features, ...geo.features];
+
+  // 画了 f′ 时，过 f 的极值点画竖直虚线（f′ 在那里为 0）；画了 f″ 时过拐点画
+  const derivGuides = [];
+  const seenX = [];
+  const vline = (x, color) => {
+    if (seenX.some((q) => Math.abs(q - x) < 1e-9 * (1 + Math.abs(x)))) return;
+    seenX.push(x);
+    derivGuides.push({ p: [x, 0], d: [0, 1], color, ...GUIDE_FAINT });
+  };
+  if (state.derive.d1 && state.toggles.extrema) {
+    for (const f of A.features) if (['max', 'min', 'gmax', 'gmin'].includes(f.type) && !f.atEnd) vline(f.p[0], FEATURES[f.type].color);
+  }
+  if (state.derive.d2 && state.toggles.inflection) {
+    for (const f of A.features) if (f.type === 'inflection') vline(f.p[0], FEATURES.inflection.color);
+  }
+  const shownMarkers = allFeatures.filter((f) => state.toggles[FEATURES[f.type].group]);
+  // 标注大小（占坐标框的比例，估计值）：积分式比 f′(x) 这类宽、高得多
+  const sizeOf = (c) => (c.key === 'int' ? [0.21, 0.11] : [0.09, 0.07]);
+  const spots = extra.curves.length
+    ? placeLabels([{ X: A.T, Y: A.Y, size: [0.08, 0.07] }, ...extra.curves.map((c) => ({ X: c.X, Y: c.Y, size: sizeOf(c) }))], shownMarkers, xr, yr)
+    : [];
+  const layers = extra.curves.map((c, k) => {
+    const n = c.X.length;
+    const pts = new Float64Array(n * 3);
+    for (let i = 0; i < n; i++) { pts[3 * i] = c.X[i]; pts[3 * i + 1] = c.Y[i]; }
+    return { color: c.color, tag: c.key, label: texLabel(c.tex, c.color), labelAt: c.labelAt, labelPoint: spots[k + 1], curve: { pts, broken: c.broken } };
+  });
 
   const n = A.T.length;
   const pts = new Float64Array(n * 3);
@@ -493,9 +614,24 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
       const s = Math.sign(f.k) || 1; // 法向量指向曲线弯曲的一侧
       addTangentNormal(out, f.p, [tx, ty], [-ty * s, tx * s]);
     }
-    const extra = geo.hover(f.p);
-    rows.push(...extra.rows);
-    hover.polylines.push(...extra.polylines);
+    const more = geo.hover(f.p);
+    rows.push(...more.rows);
+    hover.polylines.push(...more.polylines);
+    // 导函数、原函数在同一个 x 处的值：圆点，并用竖直虚线连起来
+    if (extra.curves.length) {
+      const ys = [f.p[1]];
+      hover.dots = [];
+      for (const c of extra.curves) {
+        const v = c.at(t);
+        if (c.key === 'int') rows.push(['F(x)', fmt(v)]);
+        if (!Number.isFinite(v) || v < yr[0] || v > yr[1]) continue;
+        hover.dots.push({ p: [t, v, 0], color: c.color });
+        ys.push(v);
+      }
+      const lo = Math.max(yr[0], Math.min(...ys));
+      const hi = Math.min(yr[1], Math.max(...ys));
+      if (hi > lo) hover.polylines.push({ pts: [[t, lo, 0], [t, hi, 0]], color: 0x98a2b3, dashed: true });
+    }
     return out;
   };
 
@@ -503,8 +639,9 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
     model: {
       dims: 2, axisNames: MODES[mode].axis,
       bounds: { min: [xr[0], yr[0], 0], max: [xr[1], yr[1], 0] },
-      curve: { pts, broken: A.broken, colors },
-      guides: geo.guides,
+      curve: { pts, broken: A.broken, colors, ...(layers.length ? { label: texLabel('f(x)', MAIN_COLOR), labelAt: 0.14, labelPoint: spots[0] } : {}) },
+      layers,
+      guides: [...geo.guides, ...derivGuides],
       markers: markersFrom(allFeatures, 2, sizeOf([xr, yr])),
     },
     size: sizeOf([xr, yr]),
@@ -514,7 +651,7 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
     detailAt: detail,
     pickToParam: (pick) => A.T[pick.index],
     featureParam: (f) => f.t,
-    note: A.discontinuous && mode === 'fx' ? '函数在此区间内有间断点或无定义的地方，不标注最大值和最小值。' : '',
+    note: [A.discontinuous && mode === 'fx' ? '函数在此区间内有间断点或无定义的地方，不标注最大值和最小值。' : '', extra.note].filter(Boolean).join(''),
   };
 }
 
@@ -806,7 +943,8 @@ async function buildImplicit3(fns, exprs, ranges, P) {
 
 let buildSeq = 0;
 
-async function update({ resetCamera = false, animate = false } = {}) {
+// only：只给这几条曲线（tag）播放绘制动画
+async function update({ resetCamera = false, animate = false, only = null } = {}) {
   if (state.mode === 'multi') {
     buildSeq++; // 作废还在算的单图任务，避免旧结果盖掉多方程视图
     return updateMulti({ resetCamera });
@@ -876,7 +1014,7 @@ async function update({ resetCamera = false, animate = false } = {}) {
   built.model.showCoords = state.showCoords;
   current = built;
   pinned = false;
-  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== modeKey, animate: animate && state.animate });
+  viewer.show(built.model, { resetCamera: resetCamera || lastGood !== modeKey, animate: animate && state.animate, only });
   lastGood = modeKey;
   renderLegend(built.legend);
   renderFeatureList(built);
@@ -913,7 +1051,7 @@ function currentShare() {
     });
   } else {
     Object.assign(s, {
-      exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords,
+      exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords, derive: state.derive,
       color: state.color[isSurfaceMode(state.mode) ? 'surface' : 'curve'],
     });
   }
@@ -972,6 +1110,8 @@ function applyShare(s) {
     Object.assign(state.toggles, s.toggles);
     state.showCoords = s.showCoords;
     syncToggles();
+    Object.assign(state.derive, s.derive);
+    syncDerive();
     const kind = isSurfaceMode(s.mode) ? 'surface' : 'curve';
     if (s.color && COLOR_OPTIONS[kind].some(([v]) => v === s.color)) state.color[kind] = s.color;
     setMode(s.mode, { exprs: s.exprs, ranges: s.ranges, params: s.params, sliders: s.sliders });
@@ -1640,7 +1780,27 @@ function setMode(mode, preset = null) {
   cs.replaceChildren(...COLOR_OPTIONS[isSurface ? 'surface' : 'curve'].map(([v, t]) => h('option', { value: v }, t)));
   cs.value = isSurface ? state.color.surface : state.color.curve;
   $('#uniform').checked = state.uniform[mode] ?? MODES[mode].uniform;
+  $('#derive').hidden = mode !== 'fx';
   if (preset) loadState(preset); else loadPreset(0);
+}
+
+// “同时画”导函数、原函数的复选框和下限输入框
+function syncDerive() {
+  const D = state.derive;
+  $('#derive-d1').checked = D.d1;
+  $('#derive-d2').checked = D.d2;
+  $('#derive-int').checked = D.int;
+  $('#derive-a').value = D.a;
+  $('#derive-a-row').hidden = !D.int;
+  if (!D.int) $('#derive-err').textContent = '';
+}
+
+function initDerive() {
+  for (const k of ['d1', 'd2', 'int']) {
+    $(`#derive-${k}`).addEventListener('change', (e) => { state.derive[k] = e.target.checked; syncDerive(); update({ animate: e.target.checked, only: [k] }); });
+  }
+  $('#derive-a').addEventListener('input', (e) => { state.derive.a = e.target.value; clearTimeout(timer); timer = setTimeout(() => update(), 200); });
+  syncDerive();
 }
 
 const toggleEls = {}; // 开关名 → 复选框；showCoords 也在里面
@@ -1684,6 +1844,7 @@ async function init() {
   $('#reset').addEventListener('click', () => { viewer.resetCamera(); scheduleSave(); });
   $('#copy-link').addEventListener('click', copyLink);
   initExport();
+  initDerive();
   $('#fullscreen').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else $('#stage').requestFullscreen();

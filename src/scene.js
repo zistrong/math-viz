@@ -407,8 +407,12 @@ export class Viewer {
       this.plotGroup.add(pen);
       const total = pos.length / 6;
       // 方程标注放在可见部分的某一段上（各条曲线取不同的位置，免得叠在一起），画完才显示
-      const at = 6 * Math.min(total - 1, Math.floor(total * (layer?.labelAt ?? 0.5)));
-      const lab = this.addLabel(layer, pos[at], pos[at + 1], pos[at + 2]);
+      // 没有 layer 的主曲线也可以带标注：curve.label、curve.labelAt
+      const tag = layer ?? (curve.label ? { label: curve.label, labelAt: curve.labelAt, labelPoint: curve.labelPoint } : null);
+      const at = 6 * Math.min(total - 1, Math.floor(total * (tag?.labelAt ?? 0.5)));
+      // labelPoint：直接指定标注挂在哪个点（数学坐标）
+      const lp = tag?.labelPoint ? this.toWorld(tag.labelPoint) : null;
+      const lab = lp ? this.addLabel(tag, lp.x, lp.y, lp.z) : this.addLabel(tag, pos[at], pos[at + 1], pos[at + 2]);
       this.addReveal(layer, (e) => {
         if (lab) lab.visible = e >= 1;
         const k = Math.round(total * e);
@@ -609,7 +613,9 @@ export class Viewer {
       }
       if (!visible || !(lo < hi) || !Number.isFinite(lo) || !Number.isFinite(hi)) continue;
       const at = (t) => [gd.p[0] + gd.d[0] * t, gd.p[1] + gd.d[1] * t, 0];
-      const line = this.fatLines(this.polylineWorld([at(lo), at(hi)]), { color: new THREE.Color(gd.color).getHex(), width: 2, dashed: true });
+      const line = this.fatLines(this.polylineWorld([at(lo), at(hi)]), {
+        color: new THREE.Color(gd.color).getHex(), width: gd.width ?? 2, dashed: true, opacity: gd.opacity ?? 1,
+      });
       line.position.z = -0.005;
       this.plotGroup.add(line);
       if (gd.label) {
@@ -835,6 +841,13 @@ export class Viewer {
       const edge = new THREE.LineSegments(new THREE.EdgesGeometry(quad.geometry), new THREE.LineBasicMaterial({ color: 0xd97706 }));
       edge.quaternion.copy(quad.quaternion);
       grp.add(edge);
+    }
+    // 其他曲线上的对应点（如导函数在同一个 x 处的值）
+    for (const d of h.dots || []) {
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(DOT_R * 1.05, 20, 14), new THREE.MeshBasicMaterial({ color: themeColor(d.color) }));
+      dot.position.copy(this.toWorld(d.p));
+      dot.userData.screen = true;
+      this.hoverGroup.add(dot);
     }
     for (const pl of h.polylines || []) {
       this.hoverGroup.add(this.fatLines(this.polylineWorld(pl.pts), { color: pl.color, width: 2, dashed: !!pl.dashed, opacity: 0.9 }));
