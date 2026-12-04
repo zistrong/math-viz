@@ -18,7 +18,7 @@ describe('pack / unpack', () => {
   });
 
   it('连续输入方程往返不变', () => {
-    const s = { mode: 'multi', equations: ['y=x^2', 'x^2+y^2=4'], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], showLabels: false, params: {}, sliders: {} };
+    const s = { mode: 'multi', equations: ['y=x^2', 'x^2+y^2=4'], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], showLabels: false, showIntersections: false, params: {}, sliders: {} };
     expect(unpack(pack(s), LAYOUT)).toEqual(s);
   });
 

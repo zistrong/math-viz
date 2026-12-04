@@ -17,6 +17,7 @@ export function pack(s) {
   if (s.mode === 'multi') {
     o.q = s.equations;
     if (s.showLabels === false) o.l = 0;
+    if (s.showIntersections === false) o.i = 0;
   } else {
     o.e = s.exprs;
     const off = TOGGLE_KEYS.filter((k) => s.toggles && s.toggles[k] === false);
@@ -47,6 +48,7 @@ export function unpack(o, layout) {
     if (!Array.isArray(o.q) || o.q.length > MAX_ITEMS || !o.q.every(isText)) return null;
     s.equations = [...o.q];
     s.showLabels = o.l !== 0;
+    s.showIntersections = o.i !== 0;
   } else {
     if (!Array.isArray(o.e) || o.e.length !== L.fields || !o.e.every(isText)) return null;
     s.exprs = [...o.e];
