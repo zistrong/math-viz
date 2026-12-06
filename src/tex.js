@@ -3,11 +3,14 @@
 
 const FUNCS = [
   'arcsin', 'arccos', 'arctan', 'asin', 'acos', 'atan',
-  'sinh', 'cosh', 'tanh',
-  'sin', 'cos', 'tan', 'cot', 'sec', 'csc',
+  'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+  'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'sech', 'csch', 'coth',
   'ln', 'log', 'lg', 'exp', 'sqrt', 'abs', 'sgn', 'sign', 'floor', 'ceil',
 ];
 const FUNC_SET = new Set(FUNCS);
+
+// cases 条件里的比较运算；= 仍是普通符号，由 parseEquation / parseChain 处理
+const CMP = { lt: '<', gt: '>', le: '<=', leq: '<=', ge: '>=', geq: '>=', ne: '!==', neq: '!==' };
 
 const GREEK = {
   theta: 'theta', vartheta: 'theta', phi: 'phi', varphi: 'phi',
@@ -55,6 +58,7 @@ export function tokenize(src) {
   const skipSpace = () => { while (i < src.length && /\s/.test(src[i])) i++; };
 
   const readDelimiter = (side) => {
+
     skipSpace();
     let d = src[i];
     if (d === '\\') {
@@ -72,6 +76,7 @@ export function tokenize(src) {
 
   while (i < src.length) {
     const c = src[i];
+    if (c === '\\' && src[i + 1] === '\\') { push('row', '\\\\'); i += 2; continue; }
     if (/\s/.test(c)) { i++; continue; }
     if (/[0-9.]/.test(c)) {
       let j = i;
@@ -121,7 +126,19 @@ export function tokenize(src) {
         const word = src.slice(i + 1, end).trim();
         i = end + 1;
         if (!/^[a-zA-Z]*$/.test(word)) throw new TexError(`无法识别 \\${name}{${word}}`);
+        if (FUNC_SET.has(word)) { push('fn', word); continue; }
         pushLetters(word);
+        continue;
+      }
+      if (name === 'sum' || name === 'int') { push(name, name); continue; }
+      if (CMP[name]) { push('cmp', CMP[name]); continue; }
+      if (name === 'begin' || name === 'end') {
+        skipSpace();
+        if (src[i] !== '{') throw new TexError(`\\${name} 后面需要 {cases}`);
+        const end = src.indexOf('}', i);
+        if (end < 0 || src.slice(i + 1, end).trim() !== 'cases') throw new TexError('只支持 cases 环境');
+        i = end + 1;
+        push(name === 'begin' ? 'casesStart' : 'casesEnd', 'cases');
         continue;
       }
       if (FUNC_SET.has(name)) { push('fn', name); continue; }
@@ -142,6 +159,8 @@ export function tokenize(src) {
     if (c === '−') { push('sym', '-'); i++; continue; }
     if (c === '[') { push('sym', '['); i++; continue; }
     if (c === ']') { push('sym', ']'); i++; continue; }
+    if (c === '<' || c === '>') { push('cmp', c); i++; continue; }
+    if (c === '&') { push('amp', '&'); i++; continue; }
     if ('+-*/^_(){}|,=!'.includes(c)) { push('sym', c); i++; continue; }
     throw new TexError(`无法识别的字符 “${c}”`);
   }
@@ -152,6 +171,7 @@ const num = (v) => ({ k: 'num', v });
 const bin = (op, a, b) => ({ k: 'bin', op, a, b });
 const neg = (a) => ({ k: 'neg', a });
 const call = (fn, ...args) => ({ k: 'call', fn, args });
+const fact = (a) => ({ k: 'fact', a });
 
 const INVERSE = { sin: 'asin', cos: 'acos', tan: 'atan', sinh: 'asinh', cosh: 'acosh', tanh: 'atanh' };
 
@@ -166,11 +186,13 @@ class Parser {
   next() { return this.t[this.i++]; }
   isSym(v) { const k = this.peek(); return !!k && k.type === 'sym' && k.value === v; }
   eat(v) { if (this.isSym(v)) { this.i++; return true; } return false; }
+  isType(type) { const k = this.peek(); return !!k && k.type === type; }
+  eatType(type) { if (this.isType(type)) { this.i++; return true; } return false; }
   expect(v) { if (!this.eat(v)) throw new TexError(`缺少 “${v}”`); }
 
   startsPrimary(k) {
     if (!k) return false;
-    if (['num', 'id', 'const', 'fn', 'frac', 'sqrt', 'absL'].includes(k.type)) return true;
+    if (['num', 'id', 'const', 'fn', 'frac', 'sqrt', 'absL', 'sum', 'int', 'casesStart'].includes(k.type)) return true;
     if (k.type === 'sym') {
       if (k.value === '(' || k.value === '{' || k.value === '[') return true;
       if (k.value === '|') return this.bars === 0;
@@ -213,11 +235,78 @@ class Parser {
   }
 
   parsePower() {
-    const base = this.parsePrimary();
+    let base = this.parsePrimary();
+    while (this.eat('!')) base = fact(base);
     if (this.eat('^')) return bin('^', base, this.parseScriptArg());
-    if (this.isSym('!')) throw new TexError('不支持阶乘');
     if (this.isSym('_')) throw new TexError('不支持下标');
     return base;
+  }
+
+  // 读取 {…} 内部的 token，支持嵌套括号
+  groupTokens() {
+    this.expect('{');
+    const start = this.i;
+    let depth = 1;
+    while (this.i < this.t.length) {
+      const k = this.t[this.i++];
+      if (k.type === 'sym' && k.value === '{') depth++;
+      else if (k.type === 'sym' && k.value === '}') {
+        depth--;
+        if (!depth) return this.t.slice(start, this.i - 1);
+      }
+    }
+    throw new TexError('括号不匹配');
+  }
+
+  boundTokens() {
+    if (this.isSym('{')) return this.groupTokens();
+    const k = this.next();
+    if (!k) throw new TexError('公式不完整');
+    if (k.type === 'sym' && k.value === '-') {
+      const n = this.next();
+      if (!n || n.type !== 'num') throw new TexError('公式不完整');
+      return [k, n];
+    }
+    if (!['num', 'id', 'const'].includes(k.type)) throw new TexError('上下界要写成数字或用 {…} 括起来');
+    return [k];
+  }
+
+  parseCondition() {
+    let left = this.parseExpr();
+    let out = null;
+    for (;;) {
+      const k = this.peek();
+      const op = k && k.type === 'cmp' ? k.value : this.isSym('=') ? '===' : null;
+      if (!op) break;
+      this.next();
+      const right = this.parseExpr();
+      const cmp = { k: 'cmp', op, a: left, b: right };
+      out = out ? { k: 'and', a: out, b: cmp } : cmp;
+      left = right;
+    }
+    if (!out) throw new TexError('cases 的条件里要有比较运算');
+    return out;
+  }
+
+  parseBounded(kind) {
+    let from = null;
+    let to = null;
+    let index = null;
+    if (this.eat('_')) {
+      const toks = this.boundTokens();
+      const eq = toks.findIndex((k) => k.type === 'sym' && k.value === '=');
+      if (kind === 'sum') {
+        if (eq !== 1 || toks[0].type !== 'id') throw new TexError('求和下标要写成 i=1 的形式');
+        index = toks[0].value;
+        from = parseTokens(toks.slice(eq + 1));
+      } else {
+        if (eq >= 0) throw new TexError('积分下限只能填数值或式子');
+        from = parseTokens(toks);
+      }
+    }
+    if (this.eat('^')) to = parseTokens(this.boundTokens());
+    if (!from || !to) throw new TexError(`${kind === 'sum' ? '求和' : '定积分'}要写出上下界`);
+    return { from, to, index };
   }
 
   // ^、_、\frac 后面的参数：{…} 或者单个记号（TeX 规则：x^12 是 x^1·2）
@@ -269,6 +358,46 @@ class Parser {
         if (!c || c.type !== 'absR') throw new TexError('绝对值符号不匹配');
         return call('abs', e);
       }
+      case 'sum': {
+        const { from, to, index } = this.parseBounded('sum');
+        return { k: 'sum', index, from, to, body: this.parsePower() };
+      }
+      case 'int': {
+        const { from, to } = this.parseBounded('int');
+        // 被积表达式遇到同层的 d + 变量才结束，否则 2t\,dt 会被截成 2
+        let depth = 0;
+        let stop = -1;
+        for (let j = this.i; j < this.t.length - 1; j++) {
+          const k = this.t[j];
+          if (k.type === 'sym' && ['(', '{', '['].includes(k.value)) depth++;
+          else if (k.type === 'sym' && [')', '}', ']'].includes(k.value)) depth--;
+          else if (depth === 0 && k.type === 'id' && k.value === 'd' && this.t[j + 1].type === 'id') { stop = j; break; }
+        }
+        if (stop < 0) throw new TexError('定积分要写出积分变量，如 dx');
+        const varName = this.t[stop + 1].value;
+        const saved = this.t;
+        this.t = saved.slice(0, stop);
+        const body = this.parseExpr();
+        if (this.i !== this.t.length) throw new TexError('被积表达式写法有误');
+        this.t = saved;
+        this.i = stop + 2;
+        return { k: 'int', var: varName, from, to, body };
+      }
+      case 'casesStart': {
+        const branches = [];
+        for (;;) {
+          const value = this.parsePower();
+          if (!this.eatType('amp')) throw new TexError('cases 每行要写成 式子 & 条件');
+          const test = this.parseCondition();
+          branches.push({ test, value });
+          if (this.eatType('row')) continue;
+          break;
+        }
+        if (!this.isType('casesEnd')) throw new TexError('cases 缺少 \\end{cases}');
+        const end = this.next();
+        if (!end || end.type !== 'casesEnd') throw new TexError('cases 缺少 \\end{cases}');
+        return { k: 'cases', branches };
+      }
       case 'fn': return this.parseFn(k.value);
       case 'sym': {
         if (k.value === '(' || k.value === '[') {
@@ -300,7 +429,6 @@ class Parser {
     let power = null;
     if (this.eat('_')) base = this.parseScriptArg();
     if (this.eat('^')) power = this.parseScriptArg();
-    if (!base && this.eat('_')) base = this.parseScriptArg();
 
     const k = this.peek();
     let arg;
@@ -348,10 +476,19 @@ const isEq = (k) => k.type === 'sym' && k.value === '=';
 
 export function parseTex(src) {
   let tokens = tokenize(src);
-  // 允许写成 “y = …”，只取等号右边
+  // 允许写成 “y = …”，只剥离最外层、左边是简单变量名的赋值；
+  // 求和下标、cases 条件里的等号要留给各自的解析器。
+  let depth = 0;
   let eq = -1;
-  tokens.forEach((k, idx) => { if (isEq(k)) eq = idx; });
-  if (eq >= 0) tokens = tokens.slice(eq + 1);
+  for (let i = 0; i < tokens.length; i++) {
+    const k = tokens[i];
+    if (k.type === 'sym' && ['{', '(', '['].includes(k.value)) depth++;
+    else if (k.type === 'sym' && ['}', ')', ']'].includes(k.value)) depth--;
+    else if (isEq(k) && depth === 0) { eq = i; break; }
+  }
+  if (eq > 0 && tokens.slice(0, eq).every((k) => k.type === 'id' || (k.type === 'sym' && ['(', ')'].includes(k.value)))) {
+    tokens = tokens.slice(eq + 1);
+  }
   return parseTokens(tokens);
 }
 
@@ -382,6 +519,15 @@ export function parseChain(src) {
 export function usedVars(ast, out = new Set()) {
   if (!ast || typeof ast !== 'object') return out;
   if (Array.isArray(ast)) { ast.forEach((n) => usedVars(n, out)); return out; }
+  // 求和索引、积分变量是局部量，不应变成滑块参数
+  if (ast.k === 'sum' || ast.k === 'int') {
+    usedVars(ast.from, out);
+    usedVars(ast.to, out);
+    const inner = usedVars(ast.body, new Set());
+    inner.delete(ast.k === 'sum' ? ast.index : ast.var);
+    inner.forEach((v) => out.add(v));
+    return out;
+  }
   if (ast.k === 'var') out.add(ast.name);
   for (const val of Object.values(ast)) usedVars(val, out);
   return out;
@@ -399,6 +545,46 @@ const H = {
     if (a < 0 && Number.isInteger(n) && Math.abs(n % 2) === 1) return -Math.pow(-a, 1 / n);
     return Math.pow(a, 1 / n);
   },
+  fact(n) {
+    if (!Number.isInteger(n) || n < 0) return NaN;
+    if (n > 170) return Infinity;
+    let r = 1;
+    for (let i = 2; i <= n; i++) r *= i;
+    return r;
+  },
+  sum(fn, from, to) {
+    const lo = Math.ceil(from);
+    const hi = Math.floor(to);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo > hi || hi - lo > 1e6) return NaN;
+    let s = 0;
+    for (let i = lo; i <= hi; i++) s += fn(i);
+    return s;
+  },
+  integral(fn, a, b) {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return NaN;
+    if (a > b) return -H.integral(fn, b, a);
+    if (a === b) return 0;
+    const simpson = (l, r, fl, fm, fr) => (r - l) / 6 * (fl + 4 * fm + fr);
+    const tol = 1e-10;
+    const rec = (l, r, fl, fm, fr, whole, depth) => {
+      const m = (l + r) / 2;
+      const flm = fn((l + m) / 2);
+      const frm = fn((m + r) / 2);
+      const left = simpson(l, m, fl, flm, fm);
+      const right = simpson(m, r, fm, frm, fr);
+      const delta = left + right - whole;
+      if (depth <= 0 || Math.abs(delta) <= 15 * tol) return left + right + delta / 15;
+      return rec(l, m, fl, flm, fm, left, depth - 1) + rec(m, r, fm, frm, fr, right, depth - 1);
+    };
+    const m = (a + b) / 2;
+    const fa = fn(a);
+    const fm = fn(m);
+    const fb = fn(b);
+    return rec(a, b, fa, fm, fb, simpson(a, b, fa, fm, fb), 16);
+  },
+  sech: (x) => 1 / Math.cosh(x),
+  csch: (x) => 1 / Math.sinh(x),
+  coth: (x) => 1 / Math.tanh(x),
 };
 
 const UNARY = {
@@ -410,6 +596,7 @@ const UNARY = {
   ln: 'Math.log', log: 'Math.log10', lg: 'Math.log10', exp: 'Math.exp',
   sqrt: 'Math.sqrt', abs: 'Math.abs', sgn: 'Math.sign', sign: 'Math.sign',
   floor: 'Math.floor', ceil: 'Math.ceil',
+  sech: 'H.sech', csch: 'H.csch', coth: 'H.coth',
 };
 
 const intLiteral = (n) => {
@@ -438,6 +625,26 @@ function gen(n, ctx) {
       }
       return `(${gen(n.a, ctx)}${n.op}${gen(n.b, ctx)})`;
     }
+    case 'fact': return `H.fact(${gen(n.a, ctx)})`;
+    case 'sum': {
+      const inner = { ...ctx, vars: [...ctx.vars, n.index] };
+      return `H.sum(function(v_${n.index}){return ${gen(n.body, inner)};},${gen(n.from, ctx)},${gen(n.to, ctx)})`;
+    }
+    case 'int': {
+      const inner = { ...ctx, vars: [...ctx.vars, n.var] };
+      return `H.integral(function(v_${n.var}){return ${gen(n.body, inner)};},${gen(n.from, ctx)},${gen(n.to, ctx)})`;
+    }
+    case 'cases': {
+      if (!n.branches.length) throw new TexError('cases 里要有分支');
+      let expr = 'NaN';
+      for (let i = n.branches.length - 1; i >= 0; i--) {
+        const b = n.branches[i];
+        expr = `((${gen(b.test, ctx)})?(${gen(b.value, ctx)}):${expr})`;
+      }
+      return expr;
+    }
+    case 'cmp': return `((${gen(n.a, ctx)})${n.op}(${gen(n.b, ctx)}))`;
+    case 'and': return `((${gen(n.a, ctx)})&&(${gen(n.b, ctx)}))`;
     case 'call': {
       const a = n.args.map((x) => gen(x, ctx));
       if (n.fn === 'root') return `H.root(${a[0]},${a[1]})`;
