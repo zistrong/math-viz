@@ -44,7 +44,7 @@ describe('TeX 解析', () => {
     ['x\\cdot y\\times 2', { x: 2, y: 3 }, 12],
     ['y=x^2', { x: 3 }, 9],
     ['sin(x)+2pi', { x: 0 }, 2 * Math.PI],
-    ['\\operatorname{sech}', null, null],
+    ['\\operatorname{sech}(0)', {}, 1],
     ['\\tan\\frac{x}{2}', { x: Math.PI / 2 }, 1],
     ['\\mathrm{e}^x', { x: 1 }, Math.E],
   ])('%s', (tex, vars, want) => {

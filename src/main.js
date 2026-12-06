@@ -11,6 +11,7 @@ import { pack, unpack, encodeShare, decodeShare } from './share.js';
 import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance } from './sliders.js';
 import { snapshot } from './snapshot.js';
 import { intersectCurves } from './intersect.js';
+import { intersect3D } from './intersect3.js';
 import { runCompute } from './heavy.js';
 import { derivativeCurve, integralCurve } from './derive.js';
 import { fmt, zeroish, coord, sizeOf, vec, lineText, planeText } from './format.js';
@@ -137,6 +138,11 @@ const FEATURES = {
   zmin: { name: '局部最低点', color: '#1e6fd9', group: 'extrema' },
   inflection: { name: '拐点', color: '#178a4c', group: 'inflection' },
   cusp: { name: '尖点', color: '#178a4c', group: 'inflection' },
+  node: { name: '自交点', color: '#178a4c', group: 'inflection' },
+  isolated: { name: '孤立点', color: '#178a4c', group: 'inflection' },
+  parabolic: { name: '抛物点', color: '#0f8f9c', group: 'curvature' },
+  degenerate: { name: '参数退化点', color: '#7a3fc4', group: 'inflection' },
+  surfaceSingular: { name: '曲面奇点', color: '#d62839', group: 'inflection' },
   zero: { name: '零点', color: '#5b6573', group: 'zero' },
   kmax: { name: '曲率极大', color: '#d9730d', group: 'curvature' },
   kmin: { name: '曲率极小', color: '#0f8f9c', group: 'curvature' },
@@ -520,9 +526,9 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
   }
   const shownMarkers = allFeatures.filter((f) => state.toggles[FEATURES[f.type].group]);
   // 标注大小（占坐标框的比例，估计值）：积分式比 f′(x) 这类宽、高得多
-  const sizeOf = (c) => (c.key === 'int' ? [0.21, 0.11] : [0.09, 0.07]);
+  const labelSizeOf = (c) => (c.key === 'int' ? [0.21, 0.11] : [0.09, 0.07]);
   const spots = extra.curves.length
-    ? placeLabels([{ X: A.T, Y: A.Y, size: [0.08, 0.07] }, ...extra.curves.map((c) => ({ X: c.X, Y: c.Y, size: sizeOf(c) }))], shownMarkers, xr, yr)
+    ? placeLabels([{ X: A.T, Y: A.Y, size: [0.08, 0.07] }, ...extra.curves.map((c) => ({ X: c.X, Y: c.Y, size: labelSizeOf(c) }))], shownMarkers, xr, yr)
     : [];
   const layers = extra.curves.map((c, k) => {
     const n = c.X.length;
@@ -674,7 +680,7 @@ async function buildSurface(mode, fns, exprs, [[u0, u1], [v0, v1]], P) {
   const hv = (v1 - v0) * 1e-3;
   const count = (nu + 1) * (nv + 1);
   // 网格点和曲率在 Worker 里算；这里只负责范围、着色、特征点和悬停读数
-  const { pts, K: Kv, H: Hv, Z: Zv, criticals } = await runCompute('surface', {
+  const { pts, K: Kv, H: Hv, Z: Zv, features: computedFeatures } = await runCompute('surface', {
     mode, exprs, ranges: [[u0, u1], [v0, v1]], params: P, nu, nv,
   });
   const comp = (k) => { const a = new Float64Array(count); for (let i = 0; i < count; i++) a[i] = pts[3 * i + k]; return a; };
@@ -702,11 +708,11 @@ async function buildSurface(mode, fns, exprs, [[u0, u1], [v0, v1]], P) {
     legend = { title: cm === 'K' ? '高斯曲率 K' : '平均曲率 H', stops: DIVERGING_STOPS, min: `≤ ${fmt(-top, 3)}`, max: `≥ ${fmt(top, 3)}` };
   }
 
-  // 特征点：只对 z=f(x,y)
+  // 特征点：z=f(x,y) 的临界点与最值；参数曲面的抛物点、参数退化点
   const features = [];
   let note = '';
   if (mode === 'zxy') {
-    for (const c of criticals) features.push({ type: c.type, p: [c.x, c.y, c.z], uv: [c.x, c.y] });
+    for (const c of computedFeatures) features.push({ type: c.type, p: [c.x, c.y, c.z], uv: [c.x, c.y] });
     let allFinite = true;
     let iMax = 0;
     let iMin = 0;
@@ -734,6 +740,8 @@ async function buildSurface(mode, fns, exprs, [[u0, u1], [v0, v1]], P) {
         }
       }
     } else if (!allFinite || rz.clipped) note = '函数在此区域内有无定义或趋于无穷的地方，不标注最大值和最小值。';
+  } else {
+    for (const f of computedFeatures) features.push({ type: f.type, p: f.p, uv: f.uv });
   }
 
   const detail = (u, v) => {
@@ -849,7 +857,7 @@ async function buildImplicit3(fns, exprs, ranges, P) {
   const max = ranges.map((r) => r[1]);
   const hh = ranges.map((r) => (r[1] - r[0]) * 1e-3);
   // 56³ 的网格和逐点曲率在 Worker 里算，主线程只装配颜色和模型
-  const { positions, index, normals, K: Kv, H: Hv } = await runCompute('implicit3', {
+  const { positions, index, normals, K: Kv, H: Hv, features: computedFeatures } = await runCompute('implicit3', {
     expr: exprs[0], ranges, params: P,
   });
   const n = positions.length / 3;
@@ -871,6 +879,8 @@ async function buildImplicit3(fns, exprs, ranges, P) {
     legend = { title: cm === 'K' ? '高斯曲率 K' : '平均曲率 H', stops: DIVERGING_STOPS, min: `≤ ${fmt(-top, 3)}`, max: `≥ ${fmt(top, 3)}` };
   }
 
+  const features = computedFeatures.map((f) => ({ type: f.type, p: f.p }));
+
   const detail = (p0) => {
     const p = projectToSurface(F, p0, hh);
     const f = implicitSurfaceFrame(F, p, hh);
@@ -886,11 +896,11 @@ async function buildImplicit3(fns, exprs, ranges, P) {
       dims: 3, axisNames: MODES.imp3.axis,
       bounds: { min, max },
       mesh: { positions, normals, index, colors },
-      markers: [],
+      markers: markersFrom(features, 3, sizeOf([min, max])),
     },
     size: sizeOf(ranges),
     legend,
-    features: [],
+    features,
     detailAt: detail,
     pickToParam: (pick) => pick.p,
     featureParam: (f) => f.p,
@@ -1166,10 +1176,18 @@ function updateMulti({ resetCamera = false, animate = false, only = null } = {})
   });
 
   const cross = dims === 2 && M.showIntersections ? multiIntersections(ranges) : [];
-  renderIntersections(cross, dims);
+  const cross3 = dims === 3 && M.showIntersections ? multiIntersections3(ranges) : [];
+  renderIntersections(dims === 3 ? cross3 : cross, dims);
   const size = sizeOf(ranges);
-  const markers = cross.flatMap((c) => c.points.map((q) => ({
-    p: [q.p[0], q.p[1], 0], name: q.tangent ? '交点（相切）' : '交点', color: CROSS_COLOR, priority: 0, coord: coord(q.p, 2, size),
+  const markers = dims === 2
+    ? cross.flatMap((c) => c.points.map((q) => ({
+      p: [q.p[0], q.p[1], 0], name: q.tangent ? '交点（相切）' : '交点', color: CROSS_COLOR, priority: 0, coord: coord(q.p, 2, size),
+    })))
+    : cross3.flatMap((c) => c.points.map((q) => ({
+      p: q.p, name: '交点', color: CROSS_COLOR, priority: 0, coord: coord(q.p, 3, size),
+    })));
+  const crossLayers = cross3.flatMap((c, k) => c.curves.map((curve, m) => ({
+    color: CROSS_COLOR, tag: `cross3-${c.a.id}-${c.b.id}-${m}`, curve,
   })));
 
   current = null;
@@ -1177,7 +1195,7 @@ function updateMulti({ resetCamera = false, animate = false, only = null } = {})
   viewer.show({
     dims, axisNames: ['x', 'y', dims === 3 ? 'z' : ''],
     bounds: { min: [0, 1, 2].map((k) => (k < dims ? ranges[k][0] : 0)), max: [0, 1, 2].map((k) => (k < dims ? ranges[k][1] : 0)) },
-    layers, markers,
+    layers: [...layers, ...crossLayers], markers,
     uniform: state.uniform.multi ?? true, showCoords: state.showCoords,
   }, { resetCamera: resetCamera || lastGood !== 'multi', animate: animate && state.animate, only });
   lastGood = 'multi';
@@ -1215,13 +1233,58 @@ function multiIntersections(ranges) {
   return out;
 }
 
+const cross3Cache = new Map();
+
+// 三维交线也按方程对缓存，范围或参数变了才重算
+function multiIntersections3(ranges) {
+  const items = state.multi.items;
+  const out = [];
+  const live = new Set();
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = items[i];
+      const b = items[j];
+      const id = `${a.id}|${b.id}`;
+      const key = `${a.cache.key}|${b.cache.key}|${JSON.stringify(ranges)}`;
+      live.add(id);
+      let hit = cross3Cache.get(id);
+      if (!hit || hit.key !== key) {
+        hit = { key, res: intersect3D([a, b], state.params, ranges)[0] };
+        cross3Cache.set(id, hit);
+      }
+      out.push(hit.res);
+    }
+  }
+  for (const id of cross3Cache.keys()) if (!live.has(id)) cross3Cache.delete(id);
+  return out;
+}
+
 function renderIntersections(cross, dims) {
   const M = state.multi;
   const box = $('#multi-cross-list');
   box.replaceChildren();
   if (!M.showIntersections) return;
   const note = (t) => box.append(h('p', { class: 'muted small' }, t));
-  if (dims === 3) { note('图里有曲面时是三维图形，暂不计算交点和交线。'); return; }
+  if (dims === 3) {
+    if (M.items.length < 2) { note('至少要有两个方程才有交线。'); return; }
+    const dots = (c) => [h('i', { style: `background:${themeCss(c.a.color)}` }), h('i', { style: `background:${themeCss(c.b.color)}` })];
+    const list = h('ul', { class: 'cross-list' });
+    let any = false;
+    for (const c of cross) {
+      if (c.unsupported) {
+        list.append(h('li', { class: 'cross-note' }, ...dots(c), h('span', {}, '这类方程之间的交线暂不计算')));
+        any = true;
+        continue;
+      }
+      if (!c.curves.length && !c.points.length) continue;
+      if (c.curves.length) list.append(h('li', {}, ...dots(c), h('span', {}, `${c.curves.length} 条交线`)));
+      for (const q of c.points) list.append(h('li', {}, ...dots(c), h('span', {}, `(${q.p.map((v) => fmt(v, 5)).join(', ')})`)));
+      any = true;
+    }
+    if (any) box.append(list);
+    else note('在当前范围里没有找到交线或交点。');
+    return;
+  }
   if (M.items.length < 2) { note('至少要有两个方程才有交点。'); return; }
   const dots = (c) => [h('i', { style: `background:${themeCss(c.a.color)}` }), h('i', { style: `background:${themeCss(c.b.color)}` })];
   const list = h('ul', { class: 'cross-list' });

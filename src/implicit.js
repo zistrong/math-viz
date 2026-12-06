@@ -141,6 +141,87 @@ export function traceImplicit(F, x0, x1, y0, y1, n = 220) {
   return { lines, dx, dy };
 }
 
+// F=0 且 ∇F=0 的奇点：Hessian 行列式 <0 为自交，>0 为孤立点，≈0 为尖点。
+// marching squares 会跳过梯度为零的格子，这里单独扫描并细化。
+export function singularPoints(F, x0, x1, y0, y1, n = 120) {
+  const diag = Math.hypot(x1 - x0, y1 - y0);
+  const dx = (x1 - x0) / n;
+  const dy = (y1 - y0) / n;
+  const ex = Math.max(dx * 0.02, diag * 1e-5);
+  const ey = Math.max(dy * 0.02, diag * 1e-5);
+  const hx = Math.max(dx * 0.3, diag * 1e-4);
+  const hy = Math.max(dy * 0.3, diag * 1e-4);
+  const at = (x, y) => {
+    const c = F(x, y);
+    return {
+      F: c,
+      Fx: (F(x + ex, y) - F(x - ex, y)) / (2 * ex),
+      Fy: (F(x, y + ey) - F(x, y - ey)) / (2 * ey),
+      Fxx: (F(x + hx, y) - 2 * c + F(x - hx, y)) / (hx * hx),
+      Fyy: (F(x, y + hy) - 2 * c + F(x, y - hy)) / (hy * hy),
+      Fxy: (F(x + hx, y + hy) - F(x + hx, y - hy) - F(x - hx, y + hy) + F(x - hx, y - hy)) / (4 * hx * hy),
+    };
+  };
+
+  let maxF = 0;
+  let maxG = 0;
+  for (let j = 0; j <= n; j += 2) {
+    for (let i = 0; i <= n; i += 2) {
+      const d = at(x0 + i * dx, y0 + j * dy);
+      if (!Number.isFinite(d.F) || !Number.isFinite(d.Fx) || !Number.isFinite(d.Fy)) continue;
+      maxF = Math.max(maxF, Math.abs(d.F));
+      maxG = Math.max(maxG, Math.hypot(d.Fx, d.Fy));
+    }
+  }
+  if (!(maxF > 0) || !(maxG > 0)) return [];
+
+  const seeds = [];
+  for (let j = 0; j <= n; j++) {
+    for (let i = 0; i <= n; i++) {
+      const x = x0 + i * dx;
+      const y = y0 + j * dy;
+      const d = at(x, y);
+      if (!Number.isFinite(d.F) || !Number.isFinite(d.Fx) || !Number.isFinite(d.Fy)) continue;
+      if (Math.abs(d.F) > 1e-2 * maxF || Math.hypot(d.Fx, d.Fy) > 5e-2 * maxG) continue;
+      if (seeds.some((p) => Math.hypot(p[0] - x, p[1] - y) < 3 * dx)) continue;
+      seeds.push([x, y]);
+    }
+  }
+
+  const out = [];
+  for (const [sx, sy] of seeds) {
+    let x = sx;
+    let y = sy;
+    // 最小二乘解 F=0、Fx=0、Fy=0（三个方程两个未知数）
+    for (let it = 0; it < 80; it++) {
+      const d = at(x, y);
+      const a11 = d.Fx * d.Fx + d.Fxx * d.Fxx + d.Fxy * d.Fxy;
+      const a12 = d.Fx * d.Fy + d.Fxx * d.Fxy + d.Fxy * d.Fyy;
+      const a22 = d.Fy * d.Fy + d.Fxy * d.Fxy + d.Fyy * d.Fyy;
+      const b1 = -(d.Fx * d.F + d.Fxx * d.Fx + d.Fxy * d.Fy);
+      const b2 = -(d.Fy * d.F + d.Fxy * d.Fx + d.Fyy * d.Fy);
+      const det = a11 * a22 - a12 * a12;
+      if (!(Math.abs(det) > 1e-20)) break;
+      const ux = (b1 * a22 - b2 * a12) / det;
+      const uy = (a11 * b2 - a12 * b1) / det;
+      if (!Number.isFinite(ux) || !Number.isFinite(uy) || Math.hypot(ux, uy) > 0.2 * diag) break;
+      x += ux;
+      y += uy;
+      if (Math.hypot(ux, uy) < 1e-12 * diag) break;
+    }
+    if (x < x0 - dx || x > x1 + dx || y < y0 - dy || y > y1 + dy) continue;
+    const d = at(x, y);
+    if (!Number.isFinite(d.F) || Math.abs(d.F) > 1e-4 * maxF || Math.hypot(d.Fx, d.Fy) > 1e-4 * maxG) continue;
+    const D = d.Fxx * d.Fyy - d.Fxy * d.Fxy;
+    const scaleH = Math.max(Math.abs(d.Fxx), Math.abs(d.Fyy), Math.abs(d.Fxy));
+    const eps = 1e-3 * scaleH * scaleH;
+    const type = D < -eps ? 'node' : D > eps ? 'isolated' : 'cusp';
+    if (out.some((q) => Math.hypot(q.p[0] - x, q.p[1] - y) < 1e-3 * diag)) continue;
+    out.push({ type, p: [x, y] });
+  }
+  return out;
+}
+
 export function analyzeImplicit(F, x0, x1, y0, y1, { n = 220 } = {}) {
   const { lines, dx, dy } = traceImplicit(F, x0, x1, y0, y1, n);
   const hx = (x1 - x0) * 1e-3;
@@ -259,6 +340,7 @@ export function analyzeImplicit(F, x0, x1, y0, y1, { n = 220 } = {}) {
     }
   }
 
+  features.push(...singularPoints(F, x0, x1, y0, y1, Math.max(60, Math.round(n / 2))));
   features.sort((a, b) => a.p[0] - b.p[0] || a.p[1] - b.p[1]);
   return { lines, features, frame, project: (x, y) => project(F, x, y, hx, hy) };
 }
