@@ -8,6 +8,8 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 
+const MULTI_FALLBACK = ['#1d5fd1', '#e8590c', '#2f9e44', '#c2255c', '#7048e8'];
+
 // 颜色渐变：返回 t∈[0,1] → [r,g,b]（线性色彩空间，可直接写进顶点颜色）
 export function ramp(stops) {
   const cols = stops.map((s) => new THREE.Color(s));
@@ -597,6 +599,149 @@ export class Viewer {
     });
   }
 
+  // 黎曼和矩形：半透明填充 + 边框；rects: [{x0,x1,y0,y1}]
+  buildRectangles(rects, { color = 0xe8590c, opacity = 0.3 } = {}) {
+    if (!rects.length) return;
+    const v = new THREE.Vector3();
+    const fillPos = [];
+    const edgePos = [];
+    const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    for (const r of rects) {
+      const quad = [
+        [r.x0, r.y0, 0], [r.x1, r.y0, 0], [r.x1, r.y1, 0], [r.x0, r.y1, 0],
+      ];
+      const w = quad.map((p) => this.toWorld(p, v).clone());
+      // 两个三角形
+      fillPos.push(w[0].x, w[0].y, w[0].z, w[1].x, w[1].y, w[1].z, w[2].x, w[2].y, w[2].z);
+      fillPos.push(w[0].x, w[0].y, w[0].z, w[2].x, w[2].y, w[2].z, w[3].x, w[3].y, w[3].z);
+      for (let k = 0; k < 4; k++) {
+        const a = w[k];
+        const b = w[(k + 1) % 4];
+        edgePos.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      }
+      void corners;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(fillPos), 3));
+    g.setIndex(Array.from({ length: fillPos.length / 3 }, (_, i) => i));
+    const fill = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      color: themeColor(color), transparent: true, opacity, side: THREE.DoubleSide,
+      depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    }));
+    fill.position.z = -0.015;
+    this.plotGroup.add(fill);
+    const eg = new THREE.BufferGeometry();
+    eg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(edgePos), 3));
+    this.plotGroup.add(new THREE.LineSegments(eg, new THREE.LineBasicMaterial({
+      color: themeColor(color), transparent: true, opacity: 0.75,
+    })));
+  }
+
+  // 斜率场方向线段：segments: [[x,y,0, x',y',0], ...]
+  buildField(field) {
+    if (!field || !field.segments.length) return;
+    const v = new THREE.Vector3();
+    const pos = new Float32Array(field.segments.length * 6);
+    field.segments.forEach((s, i) => {
+      this.toWorld([s[0], s[1], 0], v);
+      pos[6 * i] = v.x; pos[6 * i + 1] = v.y; pos[6 * i + 2] = v.z;
+      this.toWorld([s[3], s[4], 0], v);
+      pos[6 * i + 3] = v.x; pos[6 * i + 4] = v.y; pos[6 * i + 5] = v.z;
+    });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    this.plotGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({
+      color: themeColor(0x5b6573), transparent: true, opacity: 0.7,
+    })));
+  }
+
+  // 积分曲线：polys: [{ pts: [[x,y,0], ...] }]
+  buildIntegralCurves(curves) {
+    if (!curves || !curves.length) return;
+    curves.forEach((c, i) => {
+      const color = MULTI_FALLBACK[i % MULTI_FALLBACK.length];
+      const line = this.fatLines(this.polylineWorld(c.pts), { color, width: 3 });
+      this.plotGroup.add(line);
+      const v = new THREE.Vector3();
+      const start = c.pts[0];
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(DOT_R * 1.1, 18, 12),
+        new THREE.MeshBasicMaterial({ color: themeColor(color) }));
+      this.toWorld(start, v);
+      dot.position.copy(v);
+      dot.userData.screen = true;
+      this.plotGroup.add(dot);
+    });
+  }
+
+  // 割线（逼近切线）：一条连线 + 两个端点圆点
+  buildSecant(sec) {
+    if (!sec) return;
+    const line = this.fatLines(this.polylineWorld(sec.line), {
+      color: sec.tangent ? 0xd62839 : 0xf59e0b, width: 2.4, dashed: !sec.tangent,
+    });
+    this.plotGroup.add(line);
+    const v = new THREE.Vector3();
+    sec.pts.forEach((p, i) => {
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(DOT_R * 1.1, 18, 12),
+        new THREE.MeshBasicMaterial({ color: i === 0 ? 0x178a4c : 0xf59e0b }));
+      this.toWorld(p, v);
+      dot.position.copy(v);
+      dot.userData.screen = true;
+      this.plotGroup.add(dot);
+    });
+  }
+
+  // 曲线下面积阴影：polygons: [{ pts: [[x,y,0], ...] }]
+  buildShadows(polygons, { color = 0x7048e8, opacity = 0.2 } = {}) {
+    if (!polygons.length) return;
+    const v = new THREE.Vector3();
+    for (const poly of polygons) {
+      if (poly.pts.length < 3) continue;
+      const w = poly.pts.map((p) => this.toWorld(p, v).clone());
+      const pos = new Float32Array(w.length * 3);
+      w.forEach((p, i) => { pos[3 * i] = p.x; pos[3 * i + 1] = p.y; pos[3 * i + 2] = p.z; });
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setIndex(Array.from({ length: w.length - 2 }, (_, i) => [0, i + 1, i + 2]));
+      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+        color: themeColor(color), transparent: true, opacity, side: THREE.DoubleSide,
+        depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+      }));
+      m.position.z = -0.02;
+      this.plotGroup.add(m);
+    }
+  }
+
+  // 半透明阴影区域（平面不等式）：三角面片网格，叠在坐标轴上方一点避免 z-fighting
+  buildRegion(region, layer = null) {
+    const { pts, index } = region;
+    const n = pts.length / 3;
+    const pos = new Float32Array(n * 3);
+    const v = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      this.toWorld([pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]], v);
+      pos[3 * i] = v.x; pos[3 * i + 1] = v.y; pos[3 * i + 2] = v.z;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(index);
+    const color = layer ? themeColor(layer.color) : themeColor(0x1d5fd1);
+    const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      color, transparent: true, opacity: 0.22, side: THREE.DoubleSide,
+      depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    }));
+    mesh.position.z = -0.02;
+    this.plotGroup.add(mesh);
+    if (layer && layer.label) {
+      // 标注放在网格中心附近
+      const cx = (Math.min(...Array.from(pos, (_, i) => i % 3 === 0 ? pos[i] : Infinity)) +
+        Math.max(...Array.from(pos, (_, i) => i % 3 === 0 ? pos[i] : -Infinity))) / 2;
+      const cy = (Math.min(...Array.from(pos, (_, i) => i % 3 === 1 ? pos[i] : Infinity)) +
+        Math.max(...Array.from(pos, (_, i) => i % 3 === 1 ? pos[i] : -Infinity))) / 2;
+      this.addLabel(layer, cx, cy, mesh.position.z);
+    }
+  }
+
   // 辅助直线（准线、渐近线）：过点 p、方向 d 的无限长直线，裁到坐标框内画成虚线
   buildGuides(guides) {
     const { min, max } = this.tf;
@@ -696,11 +841,17 @@ export class Viewer {
     this.reveals = [];
     for (const L of model.layers || []) {
       if (L.mesh) this.buildMesh(L.mesh, L);
+      if (L.region) this.buildRegion(L.region, L);
       if (L.curve) this.buildCurve(L.curve, L);
       if (L.surface) this.buildSurface(L.surface, L);
     }
     if (model.mesh) this.buildMesh(model.mesh);
     if (model.curve) this.buildCurve(model.curve);
+    if (model.rectangles) this.buildRectangles(model.rectangles);
+    if (model.shadows) this.buildShadows(model.shadows);
+    if (model.secant) this.buildSecant(model.secant);
+    if (model.field) this.buildField(model.field);
+    if (model.integral) this.buildIntegralCurves(model.integral);
     if (model.guides) this.buildGuides(model.guides);
     if (model.surface) this.buildSurface(model.surface);
     this.buildMarkers(model.markers, model.showCoords);
@@ -910,6 +1061,16 @@ export class Viewer {
       const hits = this.raycaster.intersectObject(this.surfaceMesh);
       const hit = hits.find((q) => !this.clipRange || (q.point.y >= this.clipRange[0] && q.point.y <= this.clipRange[1]));
       this.onPick(hit && hit.uv ? { kind: 'surface', u: hit.uv.x, v: hit.uv.y } : null, click);
+      return;
+    }
+    // 斜率场：与 z=0 平面求交，得到初值点
+    if (this.model && this.model.field) {
+      this.raycaster.setFromCamera(new THREE.Vector2((x / w) * 2 - 1, -(y / h) * 2 + 1), this.camera);
+      const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+      const hit = new THREE.Vector3();
+      if (this.raycaster.ray.intersectPlane(plane, hit)) {
+        this.onPick({ kind: 'point', point: this.fromWorld(hit) }, click);
+      } else this.onPick(null, click);
     }
   }
 }

@@ -111,6 +111,9 @@ export function tokenize(src) {
       if (name === 'vert' || name === 'mid') { push('sym', '|'); continue; }
       if (name === 'cdot' || name === 'times' || name === 'ast') { push('sym', '*'); continue; }
       if (name === 'div') { push('sym', '/'); continue; }
+      if (name === 'leq') { push('cmp', '<='); continue; }
+      if (name === 'geq') { push('cmp', '>='); continue; }
+      if (name === 'neq') { push('cmp', '!=='); continue; }
       if (name === 'frac' || name === 'dfrac' || name === 'tfrac') { push('frac', name); continue; }
       if (name === 'sqrt') { push('sqrt', name); continue; }
       if (name === 'pi') { push('const', 'pi'); continue; }
@@ -502,6 +505,26 @@ export function parseEquation(src) {
   const right = tokens.slice(eqs[0] + 1);
   if (!left.length || !right.length) throw new TexError('等号两边都要有式子');
   return { k: 'bin', op: '-', a: parseTokens(left), b: parseTokens(right) };
+}
+
+// 不等式 “左边 < 右边” 等，返回 { k: 'cmp', op, a, b }；op 用 JS 比较运算。
+// 只认最外层的一个比较符；连写（a<b<c）会按线性区间识别（见 classifyEquation）。
+export function parseInequality(src) {
+  const tokens = tokenize(src);
+  let depth = 0;
+  let cmp = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const k = tokens[i];
+    if (k.type === 'sym' && ['{', '(', '['].includes(k.value)) depth++;
+    else if (k.type === 'sym' && ['}', ')', ']'].includes(k.value)) depth--;
+    else if (depth === 0 && k.type === 'cmp') { cmp = i; break; }
+  }
+  if (cmp < 0) return null;
+  const op = tokens[cmp].value;
+  const left = tokens.slice(0, cmp);
+  const right = tokens.slice(cmp + 1);
+  if (!left.length || !right.length) throw new TexError('不等号两边都要有式子');
+  return { k: 'cmp', op, a: parseTokens(left), b: parseTokens(right) };
 }
 
 // 按等号拆成几段，各自解析成语法树；“A = B = C” 这样的连等式给出三段

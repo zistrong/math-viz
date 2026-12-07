@@ -1,7 +1,7 @@
 // “连续输入方程”：一个输入框里写任意方程，自动判断怎么画。
 // 只负责识别方程的形式和算出要画的点，不涉及界面。
 
-import { parseChain, usedVars, compile, TexError } from './tex.js';
+import { parseChain, parseInequality, usedVars, compile, TexError } from './tex.js';
 import { analyzePlane } from './analysis.js';
 import { analyzeImplicit, implicitSurfaceFrame, polygonize } from './implicit.js';
 
@@ -17,6 +17,19 @@ const minus = (a, b) => ({ k: 'bin', op: '-', a, b });
 // 返回 { kind, needs3d, fn, F, sides, params, display }；fn 是显式那一边的式子，F 是“左边 − 右边”，
 // sides 是连等式的三段，都按 (x, y, z, P) 调用。
 export function classifyEquation(src) {
+  // 不等式：x²+y²<4 这类，把满足条件的区域涂成阴影。
+  const ineq = parseInequality(src);
+  if (ineq) {
+    const all = usedVars(ineq);
+    if (!VARS.some((n) => all.has(n))) throw new TexError('不等式里要含有 x、y 或 z');
+    const C = compile(ineq, VARS);
+    const kind = all.has('z') ? 'imp3' : 'imp2';
+    return {
+      kind, display: src, needs3d: all.has('z'),
+      fn: null, F: null, sides: null,
+      test: C.fn, params: C.params, ineq,
+    };
+  }
   const chain = parseChain(src);
   if (chain.length > 3) throw new TexError('连等式最多写三段，如 x-5=y-6=z+9');
   if (chain.length === 3) {
@@ -119,8 +132,45 @@ function lineGeometry(item, P, ranges) {
   return { pts, broken: new Uint8Array(n) };
 }
 
+// 平面不等式区域：在网格上标出满足 test(x,y,P) 的格子，填成半透明阴影多边形。
+// 返回 { region: { pts, index, nx, ny } }：pts 是网格顶点（数学坐标 z=0），index 是三角面片。
+export function regionGeometry(item, P, [[x0, x1], [y0, y1]], n = 60) {
+  const nx = n;
+  const ny = n;
+  const ok = new Uint8Array((nx + 1) * (ny + 1));
+  for (let j = 0; j <= ny; j++) {
+    const y = y0 + ((y1 - y0) * j) / ny;
+    for (let i = 0; i <= nx; i++) {
+      const x = x0 + ((x1 - x0) * i) / nx;
+      ok[j * (nx + 1) + i] = item.test(x, y, 0, P) ? 1 : 0;
+    }
+  }
+  const pts = new Float64Array((nx + 1) * (ny + 1) * 3);
+  for (let j = 0; j <= ny; j++) {
+    for (let i = 0; i <= nx; i++) {
+      const q = 3 * (j * (nx + 1) + i);
+      pts[q] = x0 + ((x1 - x0) * i) / nx;
+      pts[q + 1] = y0 + ((y1 - y0) * j) / ny;
+      pts[q + 2] = 0;
+    }
+  }
+  const index = [];
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const a = j * (nx + 1) + i;
+      const b = a + 1;
+      const c = a + nx + 1;
+      const d = c + 1;
+      if (ok[a] && ok[b] && ok[d]) index.push(a, b, d);
+      if (ok[a] && ok[d] && ok[c]) index.push(a, d, c);
+    }
+  }
+  return { region: { pts, index, nx, ny } };
+}
+
 // 平面上的曲线：返回 { pts, broken }，和单个图形的曲线数据同一格式
 export function curveGeometry(item, P, [[x0, x1], [y0, y1]]) {
+  if (item.test) return regionGeometry(item, P, [[x0, x1], [y0, y1]]);
   if (item.kind === 'fx' || item.kind === 'xy') {
     const fx = item.kind === 'fx';
     const r = fx ? (t) => [t, item.fn(t, 0, 0, P)] : (t) => [item.fn(0, t, 0, P), t];
@@ -152,6 +202,8 @@ export function curveGeometry(item, P, [[x0, x1], [y0, y1]]) {
 // 用等值面提取，返回 { mesh }；连等式是空间直线，返回 { curve }
 export function surfaceGeometry(item, P, ranges) {
   if (item.kind === 'line') return { curve: lineGeometry(item, P, ranges) };
+  // 含 z 的不等式：三维里不做体积填充，退回空几何（平面不等式在 curveGeometry 里画阴影）
+  if (item.test) return {};
   const [[x0, x1], [y0, y1]] = ranges;
   if (item.kind === 'zxy') {
     const nu = 96;

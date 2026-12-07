@@ -115,6 +115,12 @@ input.tex {
 }
 #multi-submit:hover { filter: brightness(1.08); }
 #multi-ranges { margin-top: 10px; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.preset-row .chip {
+  font: inherit; font-size: 12px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--ink); cursor: pointer;
+}
+.preset-row .chip:hover { border-color: var(--accent); color: var(--accent); }
 #multi-range-note:empty { display: none; }
 #panel h2.with-action { display: flex; align-items: center; justify-content: space-between; }
 #multi-clear, .multi-list button {

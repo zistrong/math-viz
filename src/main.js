@@ -5,8 +5,9 @@ import { compileTex, compileEquation, evalConstant } from './tex.js';
 import { analyzePlane, analyzeSpace, planeFrame, spaceFrame, surfaceFrame } from './analysis.js';
 import { implicitFrame, implicitSurfaceFrame, project, projectToSurface } from './implicit.js';
 import { detectConic, findAsymptotes } from './conic.js';
+import { detectQuadric } from './quadric.js';
 import { Viewer, ramp, themeCss } from './scene.js';
-import { classifyEquation, curveGeometry, surfaceGeometry, lineOf } from './multi.js';
+import { classifyEquation, curveGeometry, surfaceGeometry, regionGeometry, lineOf } from './multi.js';
 import { pack, unpack, encodeShare, decodeShare } from './share.js';
 import { SLIDER_DEFAULT, PERIODS, isDefaultSlider, resolveSlider, snap, advance } from './sliders.js';
 import { snapshot } from './snapshot.js';
@@ -14,6 +15,9 @@ import { intersectCurves } from './intersect.js';
 import { intersect3D } from './intersect3.js';
 import { runCompute } from './heavy.js';
 import { derivativeCurve, integralCurve } from './derive.js';
+import { riemannRects, areaShadow, integralArea } from './riemann.js';
+import { secantVisual } from './secant.js';
+import { slopeSegments, fieldIntegralCurve } from './slopeField.js';
 import { fmt, zeroish, coord, sizeOf, vec, lineText, planeText } from './format.js';
 
 MathfieldElement.fontsDirectory = `${import.meta.env.BASE_URL}mathlive-fonts`;
@@ -53,6 +57,10 @@ const MODES = {
   imp3: {
     label: '隐式曲面', group: '空间', dims: 3, vars: ['x', 'y', 'z'], axis: ['x', 'y', 'z'], equation: true,
     fields: [{ label: '方程' }], ranges: [{ label: 'x' }, { label: 'y' }, { label: 'z' }], uniform: true,
+  },
+  field: {
+    label: '斜率场', group: '平面曲线', dims: 2, vars: ['x', 'y'], axis: ['x', 'y', ''],
+    fields: [{ label: 'dy/dx =' }], ranges: [{ label: 'x' }, { label: 'y' }], uniform: false,
   },
 };
 
@@ -117,6 +125,12 @@ const PRESETS = {
     { name: '螺旋面', exprs: ['u\\cos v', 'u\\sin v', '\\frac{v}{2}'], ranges: [['-2', '2'], ['0', '2pi']] },
     { name: '悬链面', exprs: ['\\cosh u\\cos v', '\\cosh u\\sin v', 'u'], ranges: [['-1.5', '1.5'], ['0', '2pi']] },
   ],
+  field: [
+    { name: 'dy/dx = y', exprs: ['y'], ranges: [['-3', '3'], ['-3', '3']] },
+    { name: 'dy/dx = x+y', exprs: ['x+y'], ranges: [['-3', '3'], ['-3', '3']] },
+    { name: 'dy/dx = -x/y', exprs: ['-x/y'], ranges: [['-3', '3'], ['-3', '3']] },
+    { name: 'dy/dx = sin(x)', exprs: ['\\sin x'], ranges: [['-3', '3'], ['-3', '3']] },
+  ],
   imp3: [
     { name: '球面', exprs: ['x^2+y^2+z^2=4'], ranges: [['-2.4', '2.4'], ['-2.4', '2.4'], ['-2.4', '2.4']] },
     { name: '椭球面', exprs: ['\\frac{x^2}{4}+y^2+\\frac{z^2}{2}=1'], ranges: [['-2.2', '2.2'], ['-2.2', '2.2'], ['-2.2', '2.2']] },
@@ -126,6 +140,7 @@ const PRESETS = {
     { name: '心形曲面', exprs: ['\\left(x^2+\\frac{9}{4}y^2+z^2-1\\right)^3=x^2z^3+\\frac{9}{80}y^2z^3'], ranges: [['-1.5', '1.5'], ['-1.5', '1.5'], ['-1.5', '1.5']] },
   ],
 };
+
 
 // 特征点的名称、颜色、所属的开关
 const FEATURES = {
@@ -299,6 +314,31 @@ function planeGeometry(points, asymOf) {
   return { conic: c, features, guides, rows, keyPoints, hover };
 }
 
+// 割线逼近读数：两点、斜率；h→0 时给出切线斜率
+function secantRows(built) {
+  const s = built.secant;
+  if (!s || !state.secant.on) return [];
+  const rows = [
+    ['定点 A', `(${fmt(s.a)}, ${fmt(s.fa)})`],
+    ['动点 B', `(${fmt(s.b)}, ${fmt(s.fb)})`],
+    [s.tangent ? '切线斜率' : '割线斜率', fmt(s.slope, 5)],
+  ];
+  return rows;
+}
+
+// 黎曼和读数：矩形面积之和、精确积分、误差
+function riemannRows(built) {
+  const r = built.riemann;
+  if (!r || !state.riemann.on) return [];
+  const rows = [['矩形个数 n', String(r.n)]];
+  if (Number.isFinite(r.sum)) rows.push(['矩形面积之和', fmt(r.sum, 5)]);
+  if (Number.isFinite(r.exact)) {
+    rows.push(['精确积分', fmt(r.exact, 5)]);
+    if (Number.isFinite(r.sum)) rows.push(['误差', fmt(r.sum - r.exact, 5)]);
+  }
+  return rows;
+}
+
 // 把显示范围扩大到包含焦点、准线这些关键点（离得太远的不管）
 function expandToInclude(ranges, pts) {
   return ranges.map(([lo, hi], k) => {
@@ -338,6 +378,12 @@ const state = {
   // “连续输入方程”菜单：已提交的方程、共用的坐标范围、参数值
   // y = f(x) 时同时画的导函数、原函数；a 是原函数 F(x) = ∫ₐˣ f(t)dt 的下限，空着就是区间左端点
   derive: { d1: false, d2: false, int: false, a: '' },
+  // 黎曼和与面积：n 是矩形个数，mode 是取样方式，shadow 控制曲线下面积阴影
+  riemann: { on: false, n: 8, mode: 'mid', shadow: false },
+  // 割线逼近切线：a 是定点横坐标，h 是两点间距（逼近 0）
+  secant: { on: false, a: 0, h: 1 },
+  // 斜率场：drops 是已点击的初值点（表达式本身在 state.exprs 里）
+  field: { drops: [] },
   multi: { items: [], ranges: [['-5', '5'], ['-5', '5'], ['-5', '5']], params: {}, sliders: {}, showLabels: true, showIntersections: true },
 };
 
@@ -475,6 +521,18 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
   const A = analyzePlane(r, t0, t1, { kind: mode === 'fx' ? 'fx' : 'param' });
   const extra = mode === 'fx' ? deriveCurves((x) => fns[0](x, P), t0, t1, A) : { curves: [], note: '' };
 
+  // 黎曼和矩形 + 曲线下面积阴影（只对 y=f(x)）
+  const R = state.riemann;
+  const riemann = mode === 'fx' && R.on
+    ? riemannRects((x) => fns[0](x, P), t0, t1, Math.max(1, Math.round(R.n)), R.mode)
+    : { rects: [], sum: NaN };
+  const shadows = mode === 'fx' && R.shadow ? areaShadow((x) => fns[0](x, P), t0, t1) : [];
+  const exactArea = mode === 'fx' ? integralArea((x) => fns[0](x, P), t0, t1) : NaN;
+
+  // 割线逼近切线：固定一点 a，另一点 b = a+h，h 由滑块逼近 0；画割线和两个点
+  const S = state.secant;
+  const secant = mode === 'fx' && S.on ? secantVisual((x) => fns[0](x, P), t0, t1, S.a, S.h) : null;
+
   // 显示范围要把同时画的导函数、原函数也包括进去
   const ry = robustRange(extra.curves.length ? [...A.Y, ...extra.curves.flatMap((c) => Array.from(c.Y))] : A.Y);
   let xr;
@@ -606,6 +664,9 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
       bounds: { min: [xr[0], yr[0], 0], max: [xr[1], yr[1], 0] },
       curve: { pts, broken: A.broken, colors, ...(layers.length ? { label: texLabel('f(x)', MAIN_COLOR), labelAt: 0.14, labelPoint: spots[0] } : {}) },
       layers,
+      rectangles: riemann.rects,
+      shadows,
+      secant,
       guides: [...geo.guides, ...derivGuides],
       markers: markersFrom(allFeatures, 2, sizeOf([xr, yr])),
     },
@@ -613,6 +674,8 @@ function buildPlane(mode, fns, [[t0, t1]], P) {
     legend,
     geometry: geo.rows,
     features: allFeatures,
+    riemann: { sum: riemann.sum, exact: exactArea, n: Math.max(1, Math.round(R.n)) },
+    secant,
     detailAt: detail,
     pickToParam: (pick) => A.T[pick.index],
     featureParam: (f) => f.t,
@@ -851,6 +914,30 @@ async function buildImplicit2(fns, exprs, [[x0, x1], [y0, y1]], P) {
   };
 }
 
+// 斜率场 dy/dx = f(x,y)：方向场 + 点击初值画出的积分曲线
+function buildField(fns, [[x0, x1], [y0, y1]], P) {
+  const df = (x, y) => fns[0](x, y, 0, P);
+  const { segments } = slopeSegments(df, x0, x1, y0, y1);
+  const drops = state.field.drops.map(([px, py]) => fieldIntegralCurve(df, px, py, [[x0, x1], [y0, y1]]));
+  const bounds = [[x0, x1], [y0, y1]];
+  return {
+    model: {
+      dims: 2, axisNames: MODES.field.axis,
+      bounds: { min: [x0, y0, 0], max: [x1, y1, 0] },
+      field: { segments },
+      integral: drops.map((d) => ({ pts: d.pts })),
+    },
+    size: sizeOf(bounds),
+    legend: null,
+    features: [],
+    fieldDrops: state.field.drops,
+    detailAt: null,
+    pickToParam: (pick) => pick,
+    featureParam: (f) => f,
+    note: '在图上点一下，画出过该点的积分曲线；再点一下同一个点可以去掉。',
+  };
+}
+
 async function buildImplicit3(fns, exprs, ranges, P) {
   const F = (x, y, z) => fns[0](x, y, z, P);
   const min = ranges.map((r) => r[0]);
@@ -881,6 +968,21 @@ async function buildImplicit3(fns, exprs, ranges, P) {
 
   const features = computedFeatures.map((f) => ({ type: f.type, p: f.p }));
 
+  // 二次曲面识别：类型、中心、半轴
+  const qRows = [];
+  let quadric = null;
+  try {
+    quadric = detectQuadric(F, P);
+  } catch { quadric = null; }
+  if (quadric) {
+    qRows.push(['类型', quadric.name]);
+    if (quadric.center) qRows.push(['中心', `(${quadric.center.map((v) => fmt(v)).join(', ')})`]);
+    if (quadric.semiaxes) {
+      const [a, b, c] = quadric.semiaxes;
+      qRows.push(['半轴', `a=${fmt(a)}, b=${fmt(b)}, c=${fmt(c)}`]);
+    }
+  }
+
   const detail = (p0) => {
     const p = projectToSurface(F, p0, hh);
     const f = implicitSurfaceFrame(F, p, hh);
@@ -901,6 +1003,7 @@ async function buildImplicit3(fns, exprs, ranges, P) {
     size: sizeOf(ranges),
     legend,
     features,
+    geometry: qRows,
     detailAt: detail,
     pickToParam: (pick) => pick.p,
     featureParam: (f) => f.p,
@@ -969,6 +1072,7 @@ async function update({ resetCamera = false, animate = false, only = null } = {}
   try {
     if (modeKey === 'imp2') built = await buildImplicit2(fns, texs, ranges, P);
     else if (modeKey === 'imp3') built = await buildImplicit3(fns, texs, ranges, P);
+    else if (modeKey === 'field') built = buildField(fns, ranges, P);
     else if (mode.dims === 2) built = buildPlane(modeKey, fns, ranges, P);
     else if (modeKey === 'param3') built = buildSpace(fns, ranges, P);
     else built = await buildSurface(modeKey, fns, texs, ranges, P);
@@ -987,7 +1091,7 @@ async function update({ resetCamera = false, animate = false, only = null } = {}
   lastGood = modeKey;
   renderLegend(built.legend);
   renderFeatureList(built);
-  renderGeometry(built.geometry);
+  renderGeometry([...(built.geometry || []), ...riemannRows(built), ...secantRows(built)]);
   renderReadout(null);
 }
 
@@ -1020,7 +1124,7 @@ function currentShare() {
     });
   } else {
     Object.assign(s, {
-      exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords, derive: state.derive,
+      exprs: state.exprs, ranges: state.ranges, toggles: state.toggles, showCoords: state.showCoords, derive: state.derive, riemann: state.riemann, secant: state.secant, field: state.field,
       color: state.color[isSurfaceMode(state.mode) ? 'surface' : 'curve'],
     });
   }
@@ -1081,6 +1185,12 @@ function applyShare(s) {
     syncToggles();
     Object.assign(state.derive, s.derive);
     syncDerive();
+    if (s.riemann) Object.assign(state.riemann, s.riemann);
+    syncRiemann();
+    if (s.secant) Object.assign(state.secant, s.secant);
+    syncSecant();
+    if (s.field) Object.assign(state.field, s.field);
+    syncField();
     const kind = isSurfaceMode(s.mode) ? 'surface' : 'curve';
     if (s.color && COLOR_OPTIONS[kind].some(([v]) => v === s.color)) state.color[kind] = s.color;
     setMode(s.mode, { exprs: s.exprs, ranges: s.ranges, params: s.params, sliders: s.sliders });
@@ -1170,7 +1280,9 @@ function updateMulti({ resetCamera = false, animate = false, only = null } = {})
     // 范围和用到的参数都没变时，不重新计算
     const key = JSON.stringify([dims, ranges, it.params.map((n) => state.params[n])]);
     if (!it.cache || it.cache.key !== key) {
-      it.cache = { key, geom: dims === 2 ? { curve: curveGeometry(it, state.params, ranges) } : surfaceGeometry(it, state.params, ranges) };
+      it.cache = { key, geom: it.test
+        ? { region: regionGeometry(it, state.params, ranges) }
+        : dims === 2 ? { curve: curveGeometry(it, state.params, ranges) } : surfaceGeometry(it, state.params, ranges) };
     }
     return { color: it.color, tag: it.id, label: M.showLabels ? labelOf(it) : null, labelAt: LABEL_AT[i % LABEL_AT.length], ...it.cache.geom };
   });
@@ -1217,6 +1329,7 @@ function multiIntersections(ranges) {
     for (let j = i + 1; j < items.length; j++) {
       const a = items[i];
       const b = items[j];
+      if (a.test || b.test) continue; // 不等式区域不参与求交
       const id = `${a.id}|${b.id}`;
       const key = `${a.cache.key}|${b.cache.key}`;
       live.add(id);
@@ -1244,6 +1357,7 @@ function multiIntersections3(ranges) {
     for (let j = i + 1; j < items.length; j++) {
       const a = items[i];
       const b = items[j];
+      if (a.test || b.test) continue;
       const id = `${a.id}|${b.id}`;
       const key = `${a.cache.key}|${b.cache.key}|${JSON.stringify(ranges)}`;
       live.add(id);
@@ -1373,7 +1487,7 @@ function renderMultiList() {
     list.append(h('li', {},
       h('i', { style: `background:${themeCss(it.color)}` }),
       h('div', { class: 'multi-eq' }, mf,
-        ...(it.kind === 'line' ? [h('div', { class: 'multi-tag' }, '空间直线')] : is3d && !it.needs3d ? [h('div', { class: 'multi-tag' }, '在空间里是柱面')] : [])),
+        ...(it.test ? [h('div', { class: 'multi-tag' }, '不等式区域')] : it.kind === 'line' ? [h('div', { class: 'multi-tag' }, '空间直线')] : is3d && !it.needs3d ? [h('div', { class: 'multi-tag' }, '在空间里是柱面')] : [])),
       h('button', { type: 'button', title: '放回输入框修改', onclick: () => { multiField.value = it.tex; removeMulti([it]); multiField.focus(); } }, '编辑'),
       h('button', { type: 'button', title: '从图中删除', 'aria-label': '删除', onclick: () => removeMulti([it]) }, '×')));
   }
@@ -1391,6 +1505,14 @@ function initMulti() {
   $('#multi-clear').addEventListener('click', () => removeMulti(state.multi.items));
   $('#multi-labels').addEventListener('change', (e) => { state.multi.showLabels = e.target.checked; updateMulti(); });
   $('#multi-cross').addEventListener('change', (e) => { state.multi.showIntersections = e.target.checked; updateMulti(); });
+
+  // 不等式快捷插入
+  const ineqExamples = ['x^2+y^2<4', 'x^2+y^2>1', 'y\\leq x^2', 'x+y\\leq 3'];
+  $('#multi-ineq').replaceChildren(...ineqExamples.map((tex) => h('button', {
+    type: 'button', class: 'chip', title: tex,
+    onclick: () => { multiField.value = tex; multiField.focus(); },
+  }, tex.replace(/\\/g, ''))));
+
 
   const rbox = $('#multi-ranges');
   ['x', 'y', 'z'].forEach((name, i) => {
@@ -1423,6 +1545,11 @@ function showDetail(param, pin) {
 
 function onPick(pick, click) {
   if (!current) return;
+  // 斜率场：点击坐标图上一点，作为初值加/删积分曲线
+  if (state.mode === 'field' && click) {
+    if (pick && pick.kind === 'point') toggleFieldDrop(pick.point);
+    return;
+  }
   if (click) {
     if (pinned) { pinned = false; showDetail(pick ? current.pickToParam(pick) : null, false); }
     else if (pick) { pinned = true; showDetail(current.pickToParam(pick), true); }
@@ -1430,6 +1557,15 @@ function onPick(pick, click) {
   }
   if (pinned) return;
   showDetail(pick ? current.pickToParam(pick) : null, false);
+}
+
+// 初值点：离已有 drop 很近就删掉，否则加一个
+function toggleFieldDrop(pt) {
+  const drops = state.field.drops;
+  const near = drops.findIndex(([x, y]) => Math.hypot(x - pt[0], y - pt[1]) < 0.12);
+  if (near >= 0) drops.splice(near, 1);
+  else drops.push([pt[0], pt[1]]);
+  update();
 }
 
 // ---------- 导出图片 ----------
@@ -1803,6 +1939,9 @@ function setMode(mode, preset = null) {
   cs.value = isSurface ? state.color.surface : state.color.curve;
   $('#uniform').checked = state.uniform[mode] ?? MODES[mode].uniform;
   $('#derive').hidden = mode !== 'fx';
+  $('#riemann-row').hidden = mode !== 'fx';
+  $('#secant-row').hidden = mode !== 'fx';
+  $('#field-clear').hidden = mode !== 'field';
   if (preset) loadState(preset); else loadPreset(0);
 }
 
@@ -1823,6 +1962,46 @@ function initDerive() {
   }
   $('#derive-a').addEventListener('input', (e) => { state.derive.a = e.target.value; clearTimeout(timer); timer = setTimeout(() => update(), 200); });
   syncDerive();
+
+  $('#riemann-on').addEventListener('change', (e) => { state.riemann.on = e.target.checked; syncRiemann(); update(); });
+  $('#riemann-shadow').addEventListener('change', (e) => { state.riemann.shadow = e.target.checked; syncRiemann(); update(); });
+  $('#riemann-mode').addEventListener('change', (e) => { state.riemann.mode = e.target.value; syncRiemann(); update(); });
+  $('#riemann-n').addEventListener('change', (e) => {
+    const v = Math.round(evalConstantSafe(e.target.value, state.riemann.n));
+    state.riemann.n = Math.max(1, Math.min(200, v));
+    syncRiemann(); update();
+  });
+
+  $('#secant-on').addEventListener('change', (e) => { state.secant.on = e.target.checked; syncSecant(); update(); });
+  $('#secant-a').addEventListener('change', (e) => { state.secant.a = evalConstantSafe(e.target.value, state.secant.a); syncSecant(); update(); });
+  $('#secant-h').addEventListener('change', (e) => { state.secant.h = evalConstantSafe(e.target.value, state.secant.h); syncSecant(); update(); });
+  syncSecant();
+}
+
+function syncSecant() {
+  const S = state.secant;
+  $('#secant-on').checked = S.on;
+  $('#secant-a').value = String(S.a);
+  $('#secant-h').value = String(S.h);
+  $('#secant-row').style.opacity = S.on ? '' : '0.55';
+}
+
+function syncField() {
+  // 斜率场的初值点随图保存；表达式本身在 state.exprs 里
+  if (!Array.isArray(state.field.drops)) state.field.drops = [];
+}
+
+function evalConstantSafe(src, fallback) {
+  try { return evalConstant(src); } catch { return fallback; }
+}
+
+function syncRiemann() {
+  const R = state.riemann;
+  $('#riemann-on').checked = R.on;
+  $('#riemann-shadow').checked = R.shadow;
+  $('#riemann-mode').value = R.mode;
+  $('#riemann-n').value = String(R.n);
+  $('#riemann-row').style.opacity = R.on ? '' : '0.55';
 }
 
 const toggleEls = {}; // 开关名 → 复选框；showCoords 也在里面
@@ -1867,6 +2046,7 @@ async function init() {
   $('#copy-link').addEventListener('click', copyLink);
   initExport();
   initDerive();
+  $('#field-clear-btn').addEventListener('click', () => { state.field.drops = []; update(); });
   $('#fullscreen').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else $('#stage').requestFullscreen();
