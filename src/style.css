@@ -52,6 +52,8 @@ html, body { height: 100%; margin: 0; }
 [hidden] { display: none !important; }
 
 #app { display: grid; grid-template-columns: 390px 1fr; height: 100%; }
+#app.panel-hidden { grid-template-columns: 0 1fr; }
+#app.panel-hidden #panel { overflow: hidden; padding-left: 0; padding-right: 0; border-right: 0; }
 
 #panel {
   overflow-y: auto;
@@ -229,6 +231,11 @@ table.geo tr + tr th, table.geo tr + tr td { border-top: 1px solid var(--hairlin
   font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--overlay); color: var(--ink); cursor: pointer;
 }
 #toolbar button:hover { border-color: var(--accent); color: var(--accent); }
+#toolbar #toggle-panel {
+  margin-right: auto; width: 34px; padding: 6px 0; font-size: 18px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+#app.panel-hidden #toggle-panel { transform: rotate(180deg); }
 
 #export-menu {
   position: absolute; top: 56px; right: 12px; z-index: 2; width: 290px; padding: 12px 14px;
@@ -272,7 +279,9 @@ table.geo tr + tr th, table.geo tr + tr td { border-top: 1px solid var(--hairlin
 #hint { position: absolute; right: 14px; bottom: 12px; font-size: 12px; color: var(--hint); pointer-events: none; }
 
 @media (max-width: 860px) {
-  #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; }
-  #stage { order: -1; }
-  #panel { border-right: 0; border-top: 1px solid var(--line); }
+  #app { display: flex; flex-direction: column; }
+  #stage { flex: 0 0 55vh; order: -1; }
+  #panel { flex: 1 1 auto; border-right: 0; border-top: 1px solid var(--line); }
+  #app.panel-hidden #stage { flex: 1 1 auto; }
+  #app.panel-hidden #panel { flex: 0 0 0; display: none; }
 }

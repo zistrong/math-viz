@@ -1872,6 +1872,22 @@ async function init() {
     else $('#stage').requestFullscreen();
   });
 
+  // 左侧工具栏：点击按钮切换隐藏/显示，状态记在本地
+  const app = $('#app');
+  const panelBtn = $('#toggle-panel');
+  let panelHidden = false;
+  try { panelHidden = localStorage.getItem('panel-hidden') === '1'; } catch { /* 存不了就默认显示 */ }
+  const setPanel = (hidden) => {
+    panelHidden = hidden;
+    app.classList.toggle('panel-hidden', hidden);
+    panelBtn.setAttribute('aria-expanded', String(!hidden));
+    panelBtn.setAttribute('aria-label', hidden ? '显示左侧工具栏' : '隐藏左侧工具栏');
+    panelBtn.title = hidden ? '显示左侧工具栏' : '隐藏左侧工具栏';
+    try { localStorage.setItem('panel-hidden', hidden ? '1' : '0'); } catch { /* 忽略 */ }
+  };
+  setPanel(panelHidden);
+  panelBtn.addEventListener('click', () => setPanel(!panelHidden));
+
   // 主题：index.html 里已按上次的选择（没有就跟随系统）设好 data-theme
   const root = document.documentElement;
   const applyTheme = (name) => {
